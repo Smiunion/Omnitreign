@@ -1,0 +1,791 @@
+#include "recorder.hpp"
+#include "sockets.hpp"
+#include "decoder_checkpoint.hpp"
+#include "local_decoder.hpp"
+#include "settlement.hpp"
+#include "../core/saved_result.hpp"
+#include <windows.h>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <fstream>
+#include <future>
+#include <memory>
+#include <cstdio>
+#include <io.h>
+#include <mutex>
+#include <set>
+#include <thread>
+#include <utility>
+
+namespace omnitreign::capture {
+using namespace std::chrono_literals;
+namespace {
+using Clock = std::chrono::steady_clock;
+using Object = Json::Object;
+Json strings(const std::vector<std::string> &v) {
+  return Json::Array(v.begin(), v.end());
+}
+
+// Share the Python recorder's byte-range lock during upgrades.
+struct CaptureLock {
+  HANDLE handle = INVALID_HANDLE_VALUE;
+  explicit CaptureLock(const fs::path &path) {
+    handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                         OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    OVERLAPPED lock{};
+    if (handle == INVALID_HANDLE_VALUE ||
+        !LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                    0, 1, 0, &lock)) {
+      if (handle != INVALID_HANDLE_VALUE)
+        CloseHandle(handle);
+      throw std::runtime_error("此目录已有采集器在运行, 或目录不可写");
+    }
+  }
+  ~CaptureLock() { CloseHandle(handle); }
+};
+struct Inbox {
+  std::mutex mutex;
+  std::condition_variable changed;
+  std::deque<Packet> packets;
+  size_t bytes = 0;
+  bool overrun = false;
+  void receive(Packet p) {
+    std::lock_guard<std::mutex> l(mutex);
+    if (overrun)
+      return;
+    if (bytes + p.bytes.size() + sizeof(Packet) > 64u * 1024 * 1024) {
+      overrun = true;
+      changed.notify_one();
+      return;
+    }
+    bytes += p.bytes.size() + sizeof(Packet);
+    packets.push_back(std::move(p));
+    changed.notify_one();
+  }
+  std::deque<Packet> take(bool wait) {
+    std::unique_lock<std::mutex> l(mutex);
+    if (wait)
+      changed.wait_for(l, 50ms, [&] { return !packets.empty() || overrun; });
+    std::deque<Packet> result;
+    result.swap(packets);
+    bytes = 0;
+    return result;
+  }
+  bool failed() {
+    std::lock_guard<std::mutex> l(mutex);
+    return overrun;
+  }
+};
+void require_decoder(bool condition, const char *message) {
+  if (!condition) throw std::runtime_error(message);
+}
+
+bool integer(const Json &value) {
+  const auto number = value.number(-1);
+  return value.is_number() && std::isfinite(number) && std::floor(number) == number;
+}
+
+struct Decode {
+  std::mutex mutex;
+  std::condition_variable changed;
+  std::deque<Json::Array> queued;
+  std::size_t pending_bytes = 0;
+  uint64_t decoded_through = 0;
+  std::atomic_bool cancel{false}, initialized{false};
+  bool draining = false, complete = false, exhausted = false;
+  std::string error, checkpoint_warning;
+  Json recovery;
+  std::thread thread;
+  std::set<std::string> seen;
+  std::vector<RecordingSegment> files;
+  fs::path session;
+  std::unique_ptr<std::FILE, decltype(&std::fclose)> messages{nullptr, &std::fclose};
+  std::atomic_uint64_t maps{0};
+  SettlementWindow map_window;
+  std::set<std::string> map_connections;
+
+  explicit Decode(const RecordOptions &options)
+      : session(options.directory),
+        messages(_wfopen((session / L"decoded-maps.jsonl").c_str(), L"ab"), &std::fclose) {
+    if (!messages) throw std::runtime_error("无法创建实时解码日志");
+    const auto executable = options.test_decoder_executable.empty()
+                                ? capture_executable() : options.test_decoder_executable;
+    thread = std::thread([this, executable, live = options.mode == "rewards"] {
+      run(executable, live);
+    });
+  }
+
+  static std::size_t size_of(const Json::Array &batch) {
+    std::size_t bytes = 0;
+    for (const auto &packet : batch)
+      bytes += std::get<std::string>(packet["udpHex"].value).size() + 256;
+    return bytes;
+  }
+
+  void run(const fs::path &executable, bool live) {
+    try {
+      LocalDecoder decoder(executable);
+      DecoderCheckpoint checkpoint(session);
+      unsigned number = 0;
+      for (;;) {
+        Json::Array batch;
+        {
+          std::unique_lock<std::mutex> lock(mutex);
+          changed.wait(lock, [&] { return cancel || draining || !queued.empty(); });
+          if (cancel || queued.empty()) break;
+          pending_bytes -= size_of(queued.front());
+          batch = std::move(queued.front());
+          queued.pop_front();
+        }
+        Json message = Object{{"batch", double(number)}, {"mode", live ? "rewards" : "map"},
+                              {"packets", std::move(batch)}};
+        if (number == 0 && !checkpoint.hints().empty()) message["hints"] = checkpoint.hints();
+        const auto response = decoder.transact(message, &cancel);
+        require_decoder(response.is_object(), "本地解码批次响应无效");
+        const auto failure = response["error"].string();
+        if (!failure.empty()) {
+          const auto valid_code = failure.size() <= 48 &&
+                                  failure.find_first_not_of("abcdefghijklmnopqrstuvwxyz_") == std::string::npos;
+          throw std::runtime_error(valid_code ? "本地解码失败: " + failure : "本地解码失败");
+        }
+
+        const Json &packets = std::as_const(message)["packets"];
+        const bool map_ready = !live && response["status"].string() == "map_ready";
+        auto through = packets.array().back()["frame"].number();
+        Json::Array events;
+        if (map_ready) {
+          const auto &map = response["map"];
+          require_decoder(map.is_object() && integer(map["template"]) && integer(map["seed"]) &&
+                              map["sinDomains"].is_array(),
+                          "本地地图解码响应不完整");
+          through = response["cutoffFrame"].number(-1);
+          const auto it = std::find_if(packets.array().begin(), packets.array().end(), [&](const auto &p) {
+            return p["frame"].number() == through;
+          });
+          require_decoder(it != packets.array().end(), "本地解码结束帧不在当前批次");
+          events.emplace_back(Object{{"messageType", 30}, {"map", map}, {"captureFrame", (*it)["frame"]},
+                                     {"epoch", (*it)["time"]}, {"direction", (*it)["direction"]}});
+        } else {
+          require_decoder(response["status"].string() == (live ? "streaming" : "pending") &&
+                              response["nextBatch"].number(-1) == number + 1 &&
+                              response["acceptedThroughFrame"].number(-1) == through,
+                          "本地解码批次确认无效");
+          if (live) {
+            require_decoder(response["events"].is_array() && response["events"].array().size() <= 4096,
+                            "本地解码事件列表无效");
+            events = response["events"].array();
+          }
+        }
+
+        std::map<std::string, unsigned> ordinals;
+        for (auto &event : events) {
+          if (cancel) break;
+          const auto &candidate = std::as_const(event);
+          const auto frame = candidate["captureFrame"].number();
+          const auto epoch = candidate["epoch"].number();
+          const auto direction = candidate["direction"].string();
+          require_decoder(candidate.is_object() && integer(candidate["messageType"]) &&
+                              integer(candidate["captureFrame"]) && frame > 0 && frame <= through &&
+                              std::isfinite(epoch) && epoch > 0 &&
+                              (direction == "inbound" || direction == "outbound") &&
+                              (!live || std::holds_alternative<std::string>(candidate["connection"].value)),
+                          "本地解码事件字段无效");
+          auto identity = std::get<Json::Object>(event.value);
+          for (auto field : {"source", "decodedAt", "utc", "eventId"}) identity.erase(field);
+          const auto hash = sha256_text(Json(std::move(identity)).dump());
+          event["eventId"] = hash + ":" + std::to_string(ordinals[hash]++);
+          if (live) event["decodedAt"] = wall_time();
+          event["source"] = live ? "local-rewards" : "local-init";
+          event["utc"] = utc_time(epoch);
+        }
+        for (const auto &event : events) {
+          if (cancel) break;
+          publish(event);
+        }
+        if (cancel) break;
+        if (checkpoint_warning.empty()) {
+          try {
+            checkpoint.observe(response["checkpoint"]);
+            if (map_ready) checkpoint.save();
+          } catch (const std::runtime_error &e) {
+            std::lock_guard<std::mutex> lock(mutex);
+            checkpoint_warning = e.what();
+          }
+        }
+        {
+          std::lock_guard<std::mutex> lock(mutex);
+          decoded_through = uint64_t(through);
+          const auto &resumed = response["recovery"];
+          if (resumed.is_object() && resumed["frame"].is_number() &&
+              !resumed["sourceCaptureId"].string().empty())
+            recovery = Object{{"sourceCaptureId", resumed["sourceCaptureId"]}, {"frame", resumed["frame"]}};
+        }
+        if (map_ready) break;
+        ++number;
+      }
+      if (checkpoint_warning.empty()) {
+        try {
+          checkpoint.save();
+        } catch (const std::runtime_error &e) {
+          std::lock_guard<std::mutex> lock(mutex);
+          checkpoint_warning = e.what();
+        }
+      }
+    } catch (const std::exception &e) {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (error.empty()) error = e.what();
+    }
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      exhausted = !queued.empty() && !initialized;
+      queued.clear();
+      pending_bytes = 0;
+      complete = true;
+    }
+    changed.notify_all();
+  }
+
+  void append(Json::Array batch, const std::vector<RecordingSegment> &segments) {
+    if (batch.empty()) return;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (cancel || draining || complete || !error.empty()) return;
+      files = segments;
+      const auto bytes = size_of(batch);
+      if (pending_bytes + bytes > 32u * 1024 * 1024) {
+        error = "本地解码积压超过上限, 原始录制仍在保存";
+        cancel = true;
+      } else {
+        pending_bytes += bytes;
+        queued.push_back(std::move(batch));
+      }
+    }
+    changed.notify_one();
+  }
+
+  void end_input_at(uint64_t frame) {
+    replace_document(session / L"decode-through.json", Object{{"frame", double(frame)}});
+    end_input();
+  }
+
+  void end_input() {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      draining = true;
+    }
+    changed.notify_all();
+  }
+
+  void finish() {
+    end_input();
+    {
+      std::unique_lock<std::mutex> lock(mutex);
+      if (!changed.wait_for(lock, 20s, [&] { return complete; })) {
+        if (error.empty()) error = "停录时本地解码尚未完成, 原始录制已保存";
+        cancel = true;
+      }
+    }
+    changed.notify_all();
+    if (thread.joinable()) thread.join();
+  }
+
+  Json diagnostics() {
+    std::lock_guard<std::mutex> lock(mutex);
+    return Object{{"backend", "local-process"}, {"acceptedThroughFrame", double(decoded_through)},
+                  {"queuedBatches", double(queued.size())}, {"liveDecoding", !complete && !draining},
+                  {"complete", complete && error.empty() && !exhausted}, {"recovery", recovery},
+                  {"error", error.empty() ? Json() : Json(error)},
+                  {"checkpointWarning", checkpoint_warning.empty() ? Json() : Json(checkpoint_warning)}};
+  }
+
+  ~Decode() {
+    cancel = true;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      draining = true;
+    }
+    changed.notify_all();
+    if (thread.joinable()) thread.join();
+  }
+
+  void publish(const Json &event) {
+    const auto id = event["eventId"].string();
+    if (!id.empty() && seen.count(id))
+      return;
+    Json located = event;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      auto frame = uint64_t(event["captureFrame"].number());
+      for (const auto &file : files) {
+        if (frame && frame <= file.packets) {
+          located["sourceFile"] = file.path.filename().u8string();
+          located["sourceFileFrame"] = double(frame);
+          break;
+        }
+        if (frame <= file.packets) break;
+        frame -= file.packets;
+      }
+    }
+    auto line = located.dump() + '\n';
+    if (fwrite(line.data(), 1, line.size(), messages.get()) != line.size() ||
+        fflush(messages.get()) != 0 || _commit(_fileno(messages.get())) != 0)
+      throw std::runtime_error("实时解码日志写入失败");
+    if (!id.empty())
+      seen.insert(id);
+    const auto epoch = event["epoch"].number();
+    std::lock_guard<std::mutex> lock(mutex);
+    if (event["map"].is_object()) {
+      const auto &m = event["map"];
+      auto identity = Json(Json::Array{m["sessionTag"].string().empty() ? event["connection"] : m["sessionTag"],
+                                       m["template"],m["seed"]}).dump();
+      if (identity != map_window.mapIdentity && epoch >= map_window.mapEpoch) {
+        map_window = {};
+        map_window.mapIdentity = identity;
+        map_window.mapEpoch = epoch;
+        map_window.mapTemplate = int(m["template"].number());
+        map_connections.clear();
+      }
+      if (identity==map_window.mapIdentity) map_connections.insert(event["connection"].string());
+      ++maps;
+      initialized = true;
+    }
+    if (!map_window.firstDay && map_window.mapEpoch && epoch >= map_window.mapEpoch &&
+        map_connections.count(event["connection"].string()))
+      for (const auto &flag : event["flags"].array())
+        if (flag[0].number() == 7500 && (flag[1].boolean() || flag[1].number() == 1))
+          map_window.firstDay = epoch;
+  }
+
+  SettlementWindow match_window() {
+    std::lock_guard<std::mutex> lock(mutex);
+    return map_window;
+  }
+};
+} // namespace
+Json probe_driver() {
+  const auto s = NpcapDriver{}.queryStatus();
+  return Object{
+      {"allowed", s.state == DriverState::ready ||
+                      s.state == DriverState::permissionRequired},
+      {"npcapInstalled", s.state != DriverState::missing},
+      {"requiresElevation", s.state == DriverState::permissionRequired},
+      {"adminOnly", s.adminOnly},
+      {"elevated", s.elevated},
+      {"reason", s.message}};
+}
+int record(const RecordOptions &opt) {
+  if (opt.mode != "rewards" && opt.mode != "map" && opt.mode != "map-full" && opt.mode != "raw")
+    throw std::runtime_error("采集模式无效");
+  fs::create_directories(opt.directory.parent_path());
+  CaptureLock owner(opt.directory.parent_path() / L".mapdigger-cloud.lock");
+  if (!fs::create_directory(opt.directory))
+    throw std::runtime_error("采集目录已存在, 请重新开始");
+  const auto start = Clock::now();
+  auto seconds = [&] {
+    return std::chrono::duration<double>(Clock::now() - start).count();
+  };
+  const auto status_file = opt.directory / L"status.json";
+  Json status = Object{{"observer", "native"},
+                       {"supervisorPid", double(GetCurrentProcessId())},
+                       {"state", "starting"}};
+  auto report = [&](const std::string &state) {
+    status["state"] = state;
+    status["utc"] = utc_time(wall_time());
+    status["elapsedSeconds"] = seconds();
+    replace_document(status_file, status);
+  };
+  try {
+    report("starting");
+    auto access = probe_driver();
+    if (!access["allowed"].boolean() || access["requiresElevation"].boolean())
+      throw std::runtime_error(access["reason"].string());
+    auto bindings = game_sockets();
+    Inbox inbox;
+    NpcapDriver driver;
+    auto ifaces = driver.selectInterfaces(bindings.local_addresses,
+                                          bindings.remote_addresses);
+    std::vector<std::string> names, addresses;
+    for (const auto &i : ifaces) {
+      names.push_back(i.name);
+      addresses.insert(addresses.end(), i.addresses.begin(), i.addresses.end());
+    }
+    std::sort(addresses.begin(), addresses.end());
+    addresses.erase(std::unique(addresses.begin(), addresses.end()),
+                    addresses.end());
+    if (names.empty())
+      throw std::runtime_error("未找到可用采集网卡");
+    if (fs::exists(opt.stop_file)) {
+      status["reason"] = "stop_requested";
+      report("stopped");
+      return 0;
+    }
+    std::unique_ptr<Decode> decoder;
+    if (opt.mode != "raw")
+      decoder = std::make_unique<Decode>(opt);
+    auto opened =
+        driver.start(names, [&](Packet p) { inbox.receive(std::move(p)); });
+    for (auto &i : opened) {
+      auto it =
+          std::find_if(ifaces.begin(), ifaces.end(), [&](const auto &chosen) {
+            return chosen.name == i.name;
+          });
+      if (it != ifaces.end())
+        i.selectionReasons = it->selectionReasons;
+    }
+    PcapngWriter writer(opt.directory, opened, opt.segment_byte_limit);
+    Json interfaces = Json::Array{};
+    for (const auto &i : opened)
+      interfaces.array().push_back(
+          Object{{"interface", i.name},
+                 {"name", i.description},
+                 {"addresses", strings(i.addresses)},
+                 {"linkType", int(i.linkType)},
+                 {"timestampResolution", int(i.timestampResolution)},
+                 {"reasons", strings(i.selectionReasons)}});
+    const auto start_epoch = wall_time();
+    const auto archive_name = recording_archive_name(start_epoch);
+    Json manifest = Object{
+        {"startedUtc", utc_time(start_epoch)},
+        {"recordingFile", archive_name},
+        {"originalRetention", opt.mode == "raw" ? "keep" : "remove-after-verified-exports-v1"},
+        {"workerCreated", worker_creation_time()},
+        {"profileLabel", "omnitreign-local"},
+        {"captureMode", opt.mode},
+        {"captureScope", "game-scoped"},
+        {"continuous", true},
+        {"observerMode", "external_passive"},
+        {"observerVersion", 5},
+        {"frameNumbering", "saved-epb-global"},
+        {"decodeMaps", bool(decoder)},
+        {"decoderBackend",
+         !decoder ? "none" : opt.mode == "rewards" ? "local-rewards" : "local-init"},
+        {"retainPacketsAfterInitialization", opt.mode == "map-full"},
+        {"stopAfterInitialization", opt.mode == "map"},
+        {"stopAfterSettlement", opt.stop_after_settlement},
+        {"interfaceAddressSnapshot",
+         Object{{"addresses", strings(addresses)}, {"details", interfaces}}},
+        {"interfaces", strings(names)},
+        {"preflight", access},
+        {"durationLimitSeconds", opt.mode == "map" ? 900 : 0}};
+    replace_document(opt.directory / L"manifest.json", manifest);
+    status["interfaces"] = interfaces;
+    status["selectedInterfaces"] = strings(names);
+    std::ofstream directions(opt.directory / L"packet-directions.jsonl",
+                             std::ios::binary),
+        resolutions(opt.directory / L"packet-direction-resolutions.jsonl",
+                    std::ios::binary);
+    PacketProcessor processor(addresses);
+    processor.observe_sockets(bindings.udp, 0);
+    uint64_t input = 0, saved = 0, savedDatagrams = 0, candidates = 0, unknown_direction = 0;
+    double deadline = 0, refresh = 0, last_sockets = -100, first_packet = 0, last_packet = 0;
+    double next_result_check = 0;
+    std::future<Json> result_query;
+    std::set<std::string> settled;
+    const auto save_file = active_result_save();
+    std::string reason, previous_sockets;
+    bool decode = bool(decoder);
+    Json::Array decode_batch;
+      auto flush_batch = [&] {
+      if (decoder && !decode_batch.empty())
+        decoder->append(std::move(decode_batch), writer.segments());
+      decode_batch.clear();
+    };
+    auto consume = [&](PacketBatch batch) {
+      savedDatagrams += batch.acceptedDatagrams;
+      for (auto &p : batch.accepted) {
+        Packet disk;
+        disk.interfaceId = p.interface_id;
+        disk.linkType = uint16_t(p.link_type);
+        disk.timestampResolution = p.timestamp_resolution;
+        disk.timestampTicks = p.timestamp_ticks;
+        disk.originalLength = p.original_length;
+        disk.capturedLength = uint32_t(p.bytes.size());
+        disk.bytes = std::move(p.bytes);
+        writer.append(disk);
+        ++saved;
+        if (!first_packet) first_packet = p.epoch;
+        last_packet = std::max(last_packet,p.epoch);
+        if (!deadline && opt.mode == "map") deadline = seconds() + 900;
+      }
+      for (const auto &r : batch.candidates) {
+        auto dir = r.direction == Direction::outbound  ? "outbound"
+                   : r.direction == Direction::inbound ? "inbound"
+                                                       : "unknown";
+        Json evidence = Object{{"captureFrame", double(r.frame)},
+                               {"direction", dir},
+                               {"source", r.direction_source},
+                               {"interface", int(r.interface_id)}};
+        if (r.skip_upload)
+          evidence["decodeSkipped"] = true;
+        if (r.direction_source == "cross_interface_cipher")
+          resolutions << evidence.dump() << '\n';
+        else if (r.direction_source == "target_socket_ownership")
+          directions << evidence.dump() << '\n';
+        if (r.direction == Direction::unknown)
+          ++unknown_direction;
+        if (decode && !r.skip_upload) {
+          decode_batch.push_back(decoder_packet(r));
+          ++candidates;
+          if (decode_batch.size() >= 128)
+            flush_batch();
+        }
+      }
+      if (!directions || !resolutions)
+        throw std::runtime_error("无法保存方向证据");
+    };
+    auto feed = [&](std::deque<Packet> packets) {
+      for (auto &p : packets) {
+        RawPacket raw;
+        raw.frame = ++input;
+        raw.input_frame = input;
+        raw.interface_id = p.interfaceId;
+        raw.link_type = p.linkType;
+        raw.timestamp_ticks = p.timestampTicks;
+        raw.timestamp_resolution = p.timestampResolution;
+        raw.original_length = p.originalLength;
+        raw.epoch = double(p.timestampTicks) /
+                    std::pow(p.timestampResolution & 128 ? 2. : 10.,
+                             p.timestampResolution & 127);
+        raw.bytes = std::move(p.bytes);
+        consume(processor.feed(std::move(raw), seconds()));
+      }
+    };
+    auto publish_status = [&](const CaptureSnapshot &stats) {
+      Json counters = Json::Array{};
+      for (const auto &i : stats.interfaces) {
+        Json::Array gaps;
+        for (const auto &gap : i.gaps)
+          gaps.emplace_back(Object{{"startEpoch",gap.startEpoch},{"endEpoch",gap.endEpoch},
+              {"attempts",double(gap.attempts)},{"readError",gap.readError},{"lastOpenError",gap.lastOpenError}});
+        counters.array().push_back(
+            Object{{"interfaceId", int(i.interfaceId)},
+                   {"packets", double(i.packets)},
+                   {"received", double(i.received)},
+                   {"dropped", double(i.dropped)},
+                   {"interfaceDropped", double(i.interfaceDropped)},
+                   {"tailPackets", double(i.tailPackets)},
+                   {"stopTailComplete", i.stopTailComplete},
+                   {"stopReason", i.stopReason},
+                   {"error", i.error},{"statisticsError",i.statisticsError},{"gaps",std::move(gaps)}});
+      }
+      status["driverCounters"] = std::move(counters);
+      status["mapDecoder"] = decoder ? decoder->diagnostics() : Json(Object{{"backend", "none"}});
+      status["mapDecoder"]["counts"] =
+          Object{{"packets", double(saved)},
+                 {"candidates", double(candidates)},
+                 {"unresolvedDirection", double(unknown_direction)},
+                 {"mapMessages", decoder ? double(decoder->maps.load()) : 0.}};
+      if (!decode) {
+        status["mapDecoder"]["state"] = !decoder ? "local_recording" :
+            opt.mode == "rewards" ? "settled_recording_raw" : "initialized_recording_raw";
+        status["mapDecoder"]["liveDecoding"] = false;
+      }
+      status["packetFilter"] = Object{{"savedPackets", double(saved)},
+                                      {"savedUdpPackets", double(saved)},
+                                      {"savedDatagrams", double(savedDatagrams)},
+                                      {"observedPackets", double(input)}};
+      Json segments = Json::Array{};
+      uint64_t file_bytes = 0;
+      for (const auto &seg : writer.segments()) {
+        file_bytes += seg.bytes;
+        segments.array().push_back(
+            Object{{"file", seg.path.filename().u8string()},
+                   {"bytes", double(seg.bytes)},
+                   {"packets", double(seg.packets)},
+                   {"running", !seg.sealed}});
+      }
+      status["captureBytes"] = double(file_bytes);
+      status["captures"] = std::move(segments);
+      status["gamePresent"] = bindings.game_present;
+      status["ownership"] =
+          Object{{"targetSockets", int(bindings.target_sockets)},
+                 {"gameUdpSockets", int(bindings.game_udp_sockets)},
+                 {"localPeers", bindings.evidence["localPeers"]}};
+    };
+    unsigned event_sequence = 0;
+    auto write_event = [&](const std::string &kind, Json row = Object{}) {
+      const auto epoch = wall_time();
+      row["kind"] = kind;
+      row["eventSequence"] = double(++event_sequence);
+      row["utc"] = utc_time(epoch);
+      row["epochNs"] = epoch * 1e9;
+      row["monotonicNs"] = std::chrono::duration<double, std::nano>(
+                               Clock::now().time_since_epoch())
+                               .count();
+      append_line(opt.directory / L"events.jsonl", row);
+    };
+    write_event("capture_supervisor_started");
+    write_event("clock_anchor");
+    double last_anchor = seconds(), last_epoch = wall_time();
+    while (reason.empty()) {
+      if (fs::exists(opt.stop_file) || fs::exists(opt.directory / L"STOP"))
+        reason = "stop_requested";
+      if (deadline && seconds() >= deadline)
+        reason = "duration_limit";
+      if (decode && decoder->initialized && opt.mode != "rewards") {
+        if (opt.mode == "map")
+          reason = "map_initialized";
+        else {
+          flush_batch();
+          decode = false;
+          decoder->end_input();
+          write_event("map_initialized_recording_continues",
+                      Object{{"liveDecoding", false}});
+        }
+      }
+      feed(inbox.take(reason.empty()));
+      consume(processor.drain(seconds()));
+      flush_batch();
+      if (inbox.failed()) {
+        reason = "capture_error";
+        status["error"] = "采集输入缓冲已满, 已停止录制并保留已接收的分片";
+        break;
+      }
+      if (seconds() >= refresh) {
+        if (first_packet && settled.empty() && (opt.test_decoder_executable.empty() || opt.test_results)) {
+          auto window = decoder ? decoder->match_window() : SettlementWindow{};
+          window.firstPacket=first_packet;
+          window.lastPacket=last_packet;
+          window.observedThrough=wall_time();
+          if (result_query.valid() && result_query.wait_for(0s)==std::future_status::ready) {
+            auto outcome=result_query.get();
+            if (outcome.is_object() && outcome["mapIdentity"].string()==window.mapIdentity) {
+              settled.insert(outcome["key"].string());
+              outcome["observedEpoch"]=wall_time();
+              outcome["throughFrame"]=double(saved);
+              if (decode && opt.mode=="rewards") {
+                decoder->end_input_at(saved);
+                decode=false;
+              }
+              status["outcome"]=outcome;
+              append_line(opt.directory/L"settlements.jsonl",outcome);
+              write_event("expedition_settled",outcome);
+              if (reason.empty() && opt.stop_after_settlement) reason="settlement";
+            }
+          }
+          if (settled.empty() && !result_query.valid() && seconds()>=next_result_check) {
+            next_result_check=seconds()+2;
+            result_query=std::async(std::launch::async,[window,save_file,settled,source=opt.test_results]{
+              if (source) return match_settlement(source(window.firstPacket),window,true,settled);
+              if (save_file.empty() && !window.firstDay) return Json{};
+              auto records=saved_results_since(window.firstDay ? window.firstDay-1 : window.firstPacket,save_file);
+              return match_settlement(records,window,!save_file.empty(),settled);
+            });
+          }
+        }
+        auto stats = driver.snapshot();
+        for (const auto &i : stats.interfaces)
+          if (!i.error.empty())
+            status["error"] = i.error;
+        if (!stats.running || status.contains("error")) {
+          if (!status.contains("error"))
+            status["error"] = "Npcap 网卡读取已终止";
+          reason = "capture_error";
+          break;
+        }
+        const double elapsed = seconds(), epoch = wall_time();
+        if (elapsed - last_anchor >= 10) {
+          if (saved)
+            write_event("clock_anchor");
+          const double deviation =
+              (epoch - last_epoch) - (elapsed - last_anchor);
+          if (std::abs(deviation) > .1)
+            write_event("clock_discontinuity",
+                        Object{{"deviationNs", deviation * 1e9}});
+          last_anchor = elapsed;
+          last_epoch = epoch;
+        }
+        bindings = game_sockets();
+        processor.observe_sockets(bindings.udp, seconds());
+        auto evidence = bindings.evidence;
+        evidence["localAddresses"] = strings(addresses);
+        auto key = evidence.dump();
+        if (saved &&
+            (key != previous_sockets || seconds() - last_sockets >= 2)) {
+          previous_sockets = key;
+          last_sockets = seconds();
+          evidence["epoch"] = wall_time();
+          evidence["utc"] = utc_time(evidence["epoch"].number());
+          append_line(opt.directory / L"sockets.jsonl", evidence);
+        }
+        directions.flush();
+        resolutions.flush();
+        publish_status(stats);
+        report(saved ? "capture_open" : "waiting_for_udp");
+        refresh = seconds() + .25;
+      }
+    }
+    driver.stop();
+    feed(inbox.take(false));
+    consume(processor.drain(seconds(), true));
+    flush_batch();
+    writer.close();
+    const auto final_stats = driver.snapshot();
+    if (inbox.failed()) {
+      reason = "capture_error";
+      status["error"] = "录制缓冲已满, 本次录制缺少部分数据";
+    }
+    for (const auto &i : final_stats.interfaces) {
+      if (!i.gaps.empty())
+        status["coverageWarnings"].array().push_back(
+            "网卡 " + std::to_string(i.interfaceId) + " 读取曾中断, 起止时间见 driverCounters");
+      if (!i.stopReason.empty() && !i.stopTailComplete)
+        status["coverageWarnings"].array().push_back(
+            "网卡 " + std::to_string(i.interfaceId) +
+            " 的尾包未能全部读出: " + i.stopReason);
+      if (i.dropped || i.interfaceDropped)
+        status["coverageWarnings"].array().push_back(
+            "网卡 " + std::to_string(i.interfaceId) +
+            " 报告有丢包, 详见 driverCounters");
+    }
+    if (decoder) decoder->end_input();
+    publish_status(final_stats);
+    auto parts = writer.segments();
+    Json archive;
+    if (!parts.empty()) {
+      try {
+        archive = compress_recording(parts, archive_name);
+      } catch (const std::exception &e) {
+        status["coverageWarnings"].array().push_back(e.what());
+      }
+    }
+    if (decoder) decoder->finish();
+    publish_status(final_stats);
+    status["captureArchives"] = Json::Array{};
+    if (archive.is_object()) {
+      status["captureArchive"] = archive;
+      status["captureArchives"].array().push_back(archive);
+      status["captureBytes"] = archive["originalBytes"];
+      status["captures"] = Json::Array{Object{{"file", fs::u8path(archive_name).stem().u8string()},
+                                              {"bytes", archive["originalBytes"]}, {"packets", double(saved)},
+                                              {"running", false}, {"sourceSegments", double(parts.size())}}};
+    }
+    status["reason"] = reason;
+    write_event("clock_anchor");
+    write_event("capture_supervisor_stopped", Object{{"reason", reason}});
+    report("stopped");
+    if (archive.is_object()) {
+      bool cleanup_failed = false;
+      for (const auto &seg : parts) {
+        std::error_code ec;
+        fs::remove(seg.path, ec);
+        if (ec) {
+          cleanup_failed = true;
+          status["coverageWarnings"].array().push_back("压缩包已校验, 原分片仍保留: " + seg.path.filename().u8string());
+        }
+      }
+      if (cleanup_failed) report("stopped");
+    }
+    return reason == "capture_error" ? 1 : 0;
+  } catch (const std::exception &error) {
+    status["reason"] = "capture_error";
+    status["error"] = error.what();
+    report("stopped");
+    throw;
+  }
+}
+} // namespace omnitreign::capture
