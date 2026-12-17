@@ -80,7 +80,8 @@ bool parse(const RawPacket &r, Parsed &o) {
       return false;
     proto = be16(b, 12);
     p = 14;
-    while (proto == 0x8100 || proto == 0x88a8) {
+    // Match the Ethernet tag types accepted by the Npcap vlan filter.
+    while (proto == 0x8100 || proto == 0x88a8 || proto == 0x9100) {
       if (p + 4 > end)
         return false;
       proto = be16(b, p + 2);

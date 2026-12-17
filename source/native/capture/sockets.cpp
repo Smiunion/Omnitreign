@@ -5,6 +5,7 @@
 #include <iphlpapi.h>
 #include <tlhelp32.h>
 #include <algorithm>
+#include <cstring>
 #include <map>
 #include <stdexcept>
 
@@ -48,7 +49,51 @@ void add_unique(std::vector<std::string> &values, const std::string &ip) {
     values.push_back(ip);
 }
 } // namespace
-GameSockets game_sockets() {
+std::optional<TcpBytes> GameTcpConnection::counters() const {
+  TCP_ESTATS_DATA_RW_v0 rw{};
+  TCP_ESTATS_DATA_ROD_v0 data{};
+  auto read = [&](auto get, auto &row) {
+    return get(&row, TcpConnectionEstatsData, reinterpret_cast<PUCHAR>(&rw), 0, sizeof(rw),
+               nullptr, 0, 0, reinterpret_cast<PUCHAR>(&data), 0, sizeof(data));
+  };
+  ULONG status;
+  if (ipv6) {
+    MIB_TCP6ROW row{};
+    row.State = MIB_TCP_STATE(state);
+    std::memcpy(&row.LocalAddr, local.data(), 16);
+    std::memcpy(&row.RemoteAddr, remote.data(), 16);
+    row.dwLocalScopeId = scope;
+    row.dwRemoteScopeId = remote_scope;
+    row.dwLocalPort = port;
+    row.dwRemotePort = remote_port;
+    status = read(GetPerTcp6ConnectionEStats, row);
+  } else {
+    MIB_TCPROW row{};
+    row.dwState = state;
+    std::memcpy(&row.dwLocalAddr, local.data(), 4);
+    std::memcpy(&row.dwRemoteAddr, remote.data(), 4);
+    row.dwLocalPort = port;
+    row.dwRemotePort = remote_port;
+    status = read(GetPerTcpConnectionEStats, row);
+  }
+  // The ROD fields are undefined when collection is off. Never enable it.
+  if (status != NO_ERROR || rw.EnableCollection != TRUE)
+    return std::nullopt;
+  return TcpBytes{data.DataBytesIn, data.DataBytesOut};
+}
+void GameSockets::add_udp_binding(const std::string &local, unsigned port, bool steam) {
+  if (steam && port == 27036) return;
+  ++target_sockets;
+  if (!steam) {
+    ++game_udp_sockets;
+    add_unique(route_addresses, local);
+  }
+  // Steam can bind all adapters at once in the lobby. Keep those sockets
+  // for packet attribution and initial selection, not as evidence of a move.
+  add_unique(local_addresses, local);
+  udp.push_back(SocketBinding{concrete(local) ? local : "", "", uint16_t(port), 0, 17});
+}
+GameSockets game_sockets(bool observe_tcp) {
   GameSockets out;
   const auto procs = process_names();
   Json rows = Json::Array{}, names = Json::Object{};
@@ -82,14 +127,7 @@ GameSockets game_sockets() {
         {"local", Json::Object{{"ip", local}, {"port", int(port)}}},
         {"remote", nullptr},
         {"status", "NONE"}});
-    if (name == "steam.exe" && port == 27036)
-      return;
-    ++out.target_sockets;
-    if (name == "nightreign.exe")
-      ++out.game_udp_sockets;
-    add_unique(out.local_addresses, local);
-    out.udp.push_back(
-        SocketBinding{concrete(local) ? local : "", "", uint16_t(port), 0, 17});
+    out.add_udp_binding(local, port, name == "steam.exe");
   };
   for (int family : {AF_INET, AF_INET6}) {
     std::vector<unsigned char> buf(8192);
@@ -132,7 +170,14 @@ GameSockets game_sockets() {
     }
     if (fetch(false)) {
       auto tcp = [&](DWORD pid, const void *local, const void *remote,
-                     DWORD port, DWORD remote_port) {
+                     DWORD port, DWORD remote_port, DWORD state,
+                     DWORD scope = 0, DWORD remote_scope = 0) {
+        if (observe_tcp && target(pid) && names[std::to_string(pid)].string() == "nightreign.exe") {
+          GameTcpConnection row{pid, state, port, remote_port, scope, remote_scope, family == AF_INET6};
+          std::memcpy(row.local.data(), local, row.ipv6 ? 16 : 4);
+          std::memcpy(row.remote.data(), remote, row.ipv6 ? 16 : 4);
+          out.game_tcp.push_back(row);
+        }
         if (target(pid) ||
             (family == AF_INET
                  ? reinterpret_cast<const unsigned char *>(local)[0] == 127
@@ -147,14 +192,14 @@ GameSockets game_sockets() {
         for (DWORD i = 0; i < t->dwNumEntries; ++i) {
           const auto &r = t->table[i];
           tcp(r.dwOwningPid, &r.dwLocalAddr, &r.dwRemoteAddr, r.dwLocalPort,
-              r.dwRemotePort);
+              r.dwRemotePort, r.dwState);
         }
       } else {
         auto t = reinterpret_cast<const MIB_TCP6TABLE_OWNER_PID *>(buf.data());
         for (DWORD i = 0; i < t->dwNumEntries; ++i) {
           const auto &r = t->table[i];
           tcp(r.dwOwningPid, r.ucLocalAddr, r.ucRemoteAddr, r.dwLocalPort,
-              r.dwRemotePort);
+              r.dwRemotePort, r.dwState, r.dwLocalScopeId, r.dwRemoteScopeId);
         }
       }
     }
@@ -189,6 +234,7 @@ GameSockets game_sockets() {
     } else if (loop(socket.remote) && matches.size() != 1)
       continue;
     add_unique(out.local_addresses, socket.local);
+    add_unique(out.route_addresses, socket.local);
     if (!loop(socket.remote))
       add_unique(out.remote_addresses, socket.remote);
   }

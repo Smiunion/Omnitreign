@@ -150,6 +150,8 @@ struct Api {
       FreeLibrary(module);
   }
 };
+using driver_detail::InterfaceOpenError;
+using PcapHandle = std::unique_ptr<Pcap, decltype(Api::close)>;
 std::string capture_filter(int datalink) {
   std::string filter = "ip proto 17 or ip6";
   if (datalink == 1)
@@ -163,72 +165,77 @@ struct CompiledFilter {
   CompiledFilter(Api &value, Pcap *handle, int datalink) : api(value) {
     auto expression = capture_filter(datalink);
     if (api.compile(handle, &code, expression.c_str(), 1, 0xffffffffu) != 0)
-      throw std::runtime_error(std::string("Npcap capture filter: ") +
+      throw InterfaceOpenError(std::string("Npcap capture filter: ") +
                                api.error(handle));
   }
   ~CompiledFilter() { api.freeCode(&code); }
 };
-Pcap *open_capture(Api &api, CaptureInterface &iface) {
+PcapHandle open_capture(Api &api, CaptureInterface &iface) {
   char error[256]{};
-  Pcap *handle = api.create(iface.name.c_str(), error);
+  PcapHandle handle(api.create(iface.name.c_str(), error), api.close);
   if (!handle)
-    throw std::runtime_error("Npcap create " + iface.name + ": " + error);
-  try {
-    auto configure = [&](bool nanos) {
-      if (api.setSnaplen(handle, int(iface.snapLength)) != 0 ||
-          api.setPromisc(handle, 0) != 0 ||
-          api.setTimeout(handle, 100) != 0)
-        throw std::runtime_error(std::string("Npcap configure: ") +
-                                 api.error(handle));
-      bool requested = false;
-      if (api.setPrecision && api.getPrecision) {
-        requested = nanos && api.setPrecision(handle, 1) == 0;
-        if (!requested && api.setPrecision(handle, 0) != 0)
-          throw std::runtime_error(
-              std::string("Npcap timestamp precision: ") +
-              api.error(handle));
-      }
-      return requested;
-    };
-    bool requestedNano = configure(true);
-    int activated = api.activate(handle);
-    if (activated == -12 &&
-        requestedNano) { // PCAP_ERROR_TSTAMP_PRECISION_NOTSUP
-      api.close(handle);
-      handle = api.create(iface.name.c_str(), error);
-      if (!handle)
-        throw std::runtime_error(std::string("Npcap precision fallback: ") +
-                                 error);
-      configure(false);
-      activated = api.activate(handle);
+    throw InterfaceOpenError(std::string("Npcap create: ") + error);
+  auto configure = [&](bool nanos) {
+    if (api.setSnaplen(handle.get(), int(iface.snapLength)) != 0 ||
+        api.setPromisc(handle.get(), 0) != 0 ||
+        api.setTimeout(handle.get(), 100) != 0)
+      throw InterfaceOpenError(std::string("Npcap configure: ") +
+                               api.error(handle.get()));
+    bool requested = false;
+    if (api.setPrecision && api.getPrecision) {
+      requested = nanos && api.setPrecision(handle.get(), 1) == 0;
+      if (!requested && api.setPrecision(handle.get(), 0) != 0)
+        throw InterfaceOpenError(std::string("Npcap timestamp precision: ") +
+                                 api.error(handle.get()));
     }
-    if (activated < 0)
-      throw std::runtime_error(std::string("Npcap activate: ") +
-                               api.error(handle));
-    int precision = api.getPrecision ? api.getPrecision(handle) : 0;
-    if (precision != 0 && precision != 1)
-      throw std::runtime_error("Unsupported Npcap timestamp precision");
-    iface.timestampResolution = precision == 1 ? 9 : 6;
-    if (api.nonblock(handle, 1, error) != 0)
-      throw std::runtime_error(std::string("Npcap nonblocking mode: ") +
+    return requested;
+  };
+  bool requestedNano = configure(true);
+  int activated = api.activate(handle.get());
+  if (activated == -12 &&
+      requestedNano) { // PCAP_ERROR_TSTAMP_PRECISION_NOTSUP
+    handle.reset();
+    handle.reset(api.create(iface.name.c_str(), error));
+    if (!handle)
+      throw InterfaceOpenError(std::string("Npcap precision fallback: ") +
                                error);
-    int link = api.datalink(handle);
-    if (link < 0 || link > 65535)
-      throw std::runtime_error("Unsupported Npcap link type");
-    iface.linkType = uint16_t(link == 12 ? 101 : link);
-    CompiledFilter filter(api, handle, link);
-    if (api.setFilter(handle, &filter.code) != 0)
-      throw std::runtime_error(std::string("Npcap set capture filter: ") +
-                               api.error(handle));
-  } catch (...) {
-    if (handle)
-      api.close(handle);
-    handle = nullptr;
-    throw;
+    configure(false);
+    activated = api.activate(handle.get());
   }
+  if (activated < 0)
+    throw InterfaceOpenError(std::string("Npcap activate: ") +
+                             api.error(handle.get()));
+  int precision = api.getPrecision ? api.getPrecision(handle.get()) : 0;
+  if (precision != 0 && precision != 1)
+    throw InterfaceOpenError("Unsupported Npcap timestamp precision");
+  iface.timestampResolution = precision == 1 ? 9 : 6;
+  if (api.nonblock(handle.get(), 1, error) != 0)
+    throw InterfaceOpenError(std::string("Npcap nonblocking mode: ") + error);
+  int link = api.datalink(handle.get());
+  iface.linkType = driver_detail::recording_link_type(link);
+  CompiledFilter filter(api, handle.get(), link);
+  if (api.setFilter(handle.get(), &filter.code) != 0)
+    throw InterfaceOpenError(std::string("Npcap set capture filter: ") +
+                             api.error(handle.get()));
   return handle;
 }
 } // namespace
+uint16_t driver_detail::recording_link_type(int datalink) {
+  const int link = datalink == 12 ? 101 : datalink; // DLT_RAW -> LINKTYPE_RAW.
+  // Match the Ethernet, loopback and raw IP framing in packets.cpp.
+  switch (link) {
+  case 0:
+  case 1:
+  case 101:
+  case 108:
+  case 228:
+  case 229:
+    return uint16_t(link);
+  default:
+    throw InterfaceOpenError("Unsupported Npcap link type " +
+                             std::to_string(datalink));
+  }
+}
 uint64_t capture_timestamp_ticks(int32_t seconds, int32_t fraction,
                                  uint8_t resolution) {
   uint64_t scale = resolution == 9   ? 1000000000ull
@@ -276,12 +283,13 @@ driver_detail::tail_read_action(bool empty, uint64_t packetTicks,
 struct NpcapDriver::Impl {
   struct Worker {
     CaptureInterface iface;
-    Pcap *handle = nullptr;
+    PcapHandle handle{nullptr, nullptr};
     std::thread thread;
     InterfaceStats stats;
   };
   std::unique_ptr<Api> api;
   std::vector<std::unique_ptr<Worker>> workers;
+  std::vector<InterfaceOpenFailure> openFailures;
   mutable std::mutex mutex;
   std::condition_variable stopSignal;
   std::atomic<bool> stopRequested{false};
@@ -296,8 +304,7 @@ struct NpcapDriver::Impl {
     worker.stats.gaps.push_back({epoch(),0,0,std::move(reason),{}});
     auto &gap=worker.stats.gaps.back();
     lock.unlock();
-    api->close(worker.handle);
-    worker.handle=nullptr;
+    worker.handle.reset();
     auto delay=std::chrono::milliseconds(500);
     lock.lock();
     while (!stopSignal.wait_for(lock,delay,[this]{return stopRequested.load();})) {
@@ -305,22 +312,19 @@ struct NpcapDriver::Impl {
       lock.unlock();
       CaptureInterface reopened=worker.iface;
       try {
-        auto *replacement=open_capture(*api,reopened);
+        auto replacement=open_capture(*api,reopened);
         if (reopened.linkType!=worker.iface.linkType ||
-            reopened.timestampResolution!=worker.iface.timestampResolution) {
-          api->close(replacement);
-          throw std::runtime_error("Npcap interface format changed");
-        }
+            reopened.timestampResolution!=worker.iface.timestampResolution)
+          throw InterfaceOpenError("Npcap interface format changed");
         lock.lock();
         if (stopRequested) {
           lock.unlock();
-          api->close(replacement);
           return false;
         }
-        worker.handle=replacement;
+        worker.handle=std::move(replacement);
         gap.endEpoch=epoch();
         return true;
-      } catch (const std::runtime_error &e) {
+      } catch (const InterfaceOpenError &e) {
         lock.lock();
         gap.lastOpenError=e.what();
       }
@@ -479,12 +483,7 @@ NpcapDriver::selectInterfaces(const std::vector<std::string> &bound,
   auto code = GetIpForwardTable2(AF_UNSPEC, &table);
   if (code != NO_ERROR)
     throw std::runtime_error("Cannot query active routes: " + winError(code));
-  struct Route {
-    size_t candidate;
-    MIB_IPFORWARD_ROW2 row;
-    uint64_t metric;
-  };
-  std::vector<Route> routes;
+  std::vector<driver_detail::Route> routes;
   for (ULONG n = 0; n < table->NumEntries; ++n) {
     const auto &row = table->Table[n];
     for (size_t k = 0; k < candidates.size(); ++k) {
@@ -500,23 +499,37 @@ NpcapDriver::selectInterfaces(const std::vector<std::string> &bound,
       uint64_t metric = row.Metric;
       if (GetIpInterfaceEntry(&ip) == NO_ERROR)
         metric += ip.Metric;
-      routes.push_back({k, row, metric});
+      const auto &prefix = row.DestinationPrefix;
+      driver_detail::Route route{k, prefix.Prefix.si_family, prefix.PrefixLength, {}, metric};
+      if (route.family == AF_INET && route.prefixLength <= 32)
+        std::memcpy(route.network.data(), &prefix.Prefix.Ipv4.sin_addr, 4);
+      else if (route.family == AF_INET6 && route.prefixLength <= 128)
+        std::memcpy(route.network.data(), &prefix.Prefix.Ipv6.sin6_addr, 16);
+      else
+        continue;
+      routes.push_back(route);
     }
   }
   FreeMibTable(table);
+  return driver_detail::select_interfaces(std::move(candidates), routes, bound, remotes);
+}
+
+std::vector<CaptureInterface> driver_detail::select_interfaces(
+    std::vector<CaptureInterface> candidates, const std::vector<Route> &routes,
+    const std::vector<std::string> &bound, const std::vector<std::string> &remotes) {
   auto mark = [&](auto predicate, const std::string &reason) {
     int prefix = -1;
     uint64_t metric = std::numeric_limits<uint64_t>::max();
     for (const auto &r : routes)
       if (predicate(r)) {
-        int p = r.row.DestinationPrefix.PrefixLength;
+        int p = int(r.prefixLength);
         if (p > prefix || (p == prefix && r.metric < metric)) {
           prefix = p;
           metric = r.metric;
         }
       }
     for (const auto &r : routes)
-      if (predicate(r) && r.row.DestinationPrefix.PrefixLength == prefix &&
+      if (predicate(r) && int(r.prefixLength) == prefix &&
           r.metric == metric) {
         auto &reasons = candidates[r.candidate].selectionReasons;
         if (std::find(reasons.begin(), reasons.end(), reason) == reasons.end())
@@ -527,15 +540,8 @@ NpcapDriver::selectInterfaces(const std::vector<std::string> &bound,
     for (int half : {0, 1})
       mark(
           [&](const Route &r) {
-            auto &prefix = r.row.DestinationPrefix;
-            if (prefix.Prefix.si_family != family || prefix.PrefixLength > 1)
-              return false;
-            const auto *bytes = family == AF_INET
-                                    ? reinterpret_cast<const uint8_t *>(
-                                          &prefix.Prefix.Ipv4.sin_addr)
-                                    : reinterpret_cast<const uint8_t *>(
-                                          &prefix.Prefix.Ipv6.sin6_addr);
-            return prefix.PrefixLength == 0 || int(bytes[0] >> 7) == half;
+            return r.family == family &&
+                   (r.prefixLength == 0 || (r.prefixLength == 1 && int(r.network[0] >> 7) == half));
           },
           "default-or-split-route");
   bool tunnel =
@@ -547,10 +553,19 @@ NpcapDriver::selectInterfaces(const std::vector<std::string> &bound,
       mark(
           [&](const Route &r) {
             return candidates[r.candidate].physical &&
-                   r.row.DestinationPrefix.Prefix.si_family == family &&
-                   r.row.DestinationPrefix.PrefixLength == 0;
+                   r.family == family && r.prefixLength == 0;
           },
           "tunnel-underlay");
+  // Establish the same baseline as a pre-game start. A game socket can
+  // nominate an adapter, but cannot prove that Npcap can open it.
+  const bool hasPhysicalRoute = std::any_of(candidates.begin(), candidates.end(), [](const auto &i) {
+    return i.operational && i.physical && !i.loopback && !i.selectionReasons.empty();
+  });
+  if (!hasPhysicalRoute)
+    for (auto &i : candidates)
+      if (i.operational && i.physical && !i.loopback)
+        i.selectionReasons.push_back("physical-fallback");
+
   for (auto &i : candidates)
     if (i.operational)
       for (const auto &address : bound)
@@ -567,36 +582,14 @@ NpcapDriver::selectInterfaces(const std::vector<std::string> &bound,
       continue;
     mark(
         [&](const Route &r) {
-          const auto &prefix = r.row.DestinationPrefix;
-          if (prefix.Prefix.si_family != family)
+          if (r.family != family)
             return false;
-          const auto *bytes = family == AF_INET
-                                  ? reinterpret_cast<const uint8_t *>(
-                                        &prefix.Prefix.Ipv4.sin_addr)
-                                  : reinterpret_cast<const uint8_t *>(
-                                        &prefix.Prefix.Ipv6.sin6_addr);
-          unsigned bits = prefix.PrefixLength;
-          for (unsigned n = 0; n < bits; ++n)
-            if ((destination[n / 8] & (128 >> (n % 8))) !=
-                (bytes[n / 8] & (128 >> (n % 8))))
+          for (unsigned n = 0; n < r.prefixLength; ++n)
+            if ((destination[n / 8] ^ r.network[n / 8]) & (128 >> (n % 8)))
               return false;
           return true;
         },
         "target-route");
-  }
-  bool chosen =
-      std::any_of(candidates.begin(), candidates.end(), [](const auto &i) {
-        return !i.loopback && !i.selectionReasons.empty();
-      });
-  if (!chosen || tunnel) {
-    bool underlay =
-        std::any_of(candidates.begin(), candidates.end(), [](const auto &i) {
-          return i.physical && !i.selectionReasons.empty();
-        });
-    if (!chosen || !underlay)
-      for (auto &i : candidates)
-        if (i.operational && i.physical)
-          i.selectionReasons.push_back("physical-fallback");
   }
   std::vector<CaptureInterface> selected;
   for (auto &i : candidates)
@@ -607,7 +600,7 @@ NpcapDriver::selectInterfaces(const std::vector<std::string> &bound,
     }
   if (std::none_of(selected.begin(), selected.end(),
                    [](const auto &i) { return !i.loopback; }))
-    throw std::runtime_error(
+    throw NoConnectedInterface(
         "Cannot determine a connected recording interface");
   return selected;
 }
@@ -615,30 +608,37 @@ std::vector<CaptureInterface>
 NpcapDriver::start(const std::vector<std::string> &names,
                    PacketCallback callback) {
   stop();
-  { std::lock_guard<std::mutex> lock(impl_->mutex); impl_->workers.clear(); }
+  {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->workers.clear();
+    impl_->openFailures.clear();
+  }
   if (names.empty() || !callback)
     throw std::invalid_argument(
         "Recording requires selected interfaces and a callback");
-  auto available = enumerateInterfaces();
+  std::vector<InterfaceOpenFailure> failures;
+  auto publishFailures = [&] {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->openFailures = std::move(failures);
+  };
   std::vector<CaptureInterface> selected;
   try {
-    for (const auto &name : names) {
-      if (std::any_of(selected.begin(), selected.end(),
-                      [&](const auto &i) { return i.name == name; }))
-        throw std::invalid_argument("Duplicate recording interface");
-      auto it = std::find_if(available.begin(), available.end(),
-                             [&](const auto &i) { return i.name == name; });
-      if (it == available.end())
-        throw std::invalid_argument(
-            "Selected Npcap interface is unavailable: " + name);
-      auto w = std::make_unique<Impl::Worker>();
-      w->iface = *it;
-      w->iface.id = uint32_t(selected.size());
-      w->handle = open_capture(*impl_->api,w->iface);
-      w->stats.interfaceId = w->iface.id;
-      selected.push_back(w->iface);
+    auto opened = driver_detail::open_selected_interfaces(
+        names, enumerateInterfaces(), failures, [&](CaptureInterface &iface) {
+          return open_capture(*impl_->api, iface);
+        });
+    selected.reserve(opened.size());
+    {
       std::lock_guard<std::mutex> lock(impl_->mutex);
-      impl_->workers.push_back(std::move(w));
+      impl_->workers.reserve(opened.size());
+      for (auto &entry : opened) {
+        auto worker = std::make_unique<Impl::Worker>();
+        worker->iface = std::move(entry.iface);
+        worker->handle = std::move(entry.handle);
+        worker->stats.interfaceId = worker->iface.id;
+        selected.push_back(worker->iface);
+        impl_->workers.push_back(std::move(worker));
+      }
     }
     impl_->stopRequested = false;
     for (auto &worker : impl_->workers) {
@@ -659,7 +659,7 @@ NpcapDriver::start(const std::vector<std::string> &names,
           auto updateStats = [&] {
             if (!w->handle) return;
             PcapStats stats{};
-            int code = impl_->api->stats(w->handle, &stats);
+            int code = impl_->api->stats(w->handle.get(), &stats);
             std::lock_guard<std::mutex> lock(impl_->mutex);
             w->stats.packets = delivered;
             if (code == 0) {
@@ -669,7 +669,7 @@ NpcapDriver::start(const std::vector<std::string> &names,
               w->stats.interfaceDropped = priorInterfaceDropped+stats.interfaceDropped;
             } else
               w->stats.statisticsError = std::string("Npcap statistics: ") +
-                               impl_->api->error(w->handle);
+                               impl_->api->error(w->handle.get());
           };
           try {
             for (;;) {
@@ -684,7 +684,7 @@ NpcapDriver::start(const std::vector<std::string> &names,
               }
               PcapHeader *header = nullptr;
               const unsigned char *data = nullptr;
-              int code = impl_->api->next(w->handle, &header, &data);
+              int code = impl_->api->next(w->handle.get(), &header, &data);
               if (code == 0) {
                 if (impl_->stopRequested) {
                   stopReason = "buffer_empty";
@@ -695,7 +695,7 @@ NpcapDriver::start(const std::vector<std::string> &names,
                 continue;
               }
               if (code < 0) {
-                const char *detail=impl_->api->error(w->handle);
+                const char *detail=impl_->api->error(w->handle.get());
                 std::string reason=detail && *detail ? detail : "Npcap read code "+std::to_string(code);
                 updateStats();
                 {
@@ -773,8 +773,10 @@ NpcapDriver::start(const std::vector<std::string> &names,
     }
   } catch (...) {
     stop();
+    publishFailures();
     throw;
   }
+  publishFailures();
   return selected;
 }
 void NpcapDriver::stop() {
@@ -794,10 +796,7 @@ void NpcapDriver::stop() {
       w->thread.join();
   // Retain final interface counters/errors for snapshot() until the next start.
   for (auto &w : impl_->workers)
-    if (w->handle) {
-      impl_->api->close(w->handle);
-      w->handle = nullptr;
-    }
+    w->handle.reset();
 }
 CaptureSnapshot NpcapDriver::snapshot() const {
   CaptureSnapshot s;
@@ -805,6 +804,7 @@ CaptureSnapshot NpcapDriver::snapshot() const {
   std::lock_guard<std::mutex> lock(impl_->mutex);
   for (const auto &w : impl_->workers)
     s.interfaces.push_back(w->stats);
+  s.openFailures = impl_->openFailures;
   return s;
 }
 

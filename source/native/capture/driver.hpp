@@ -1,10 +1,14 @@
 #pragma once
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <map>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace omnitreign::capture {
@@ -70,10 +74,83 @@ struct InterfaceStats {
   std::vector<CaptureGap> gaps;
   std::string statisticsError;
 };
+struct InterfaceOpenFailure {
+  std::string name, error;
+};
 struct CaptureSnapshot {
   bool running = false;
   std::vector<InterfaceStats> interfaces;
+  std::vector<InterfaceOpenFailure> openFailures;
 };
+struct NoConnectedInterface : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+namespace driver_detail {
+struct InterfaceOpenError : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+uint16_t recording_link_type(int datalink);
+
+// Routing snapshot, independent of the lifetime of the Windows route table.
+struct Route {
+  size_t candidate;
+  int family;
+  unsigned prefixLength;
+  std::array<uint8_t, 16> network;
+  uint64_t metric;
+};
+std::vector<CaptureInterface> select_interfaces(
+    std::vector<CaptureInterface> candidates, const std::vector<Route> &routes,
+    const std::vector<std::string> &bound, const std::vector<std::string> &remotes);
+
+// The opener owns its handle and can reject a candidate with InterfaceOpenError.
+// Any fatal error releases all handles acquired before it, before readers start.
+template <typename Open>
+auto open_selected_interfaces(const std::vector<std::string> &names,
+                              const std::vector<CaptureInterface> &available,
+                              std::vector<InterfaceOpenFailure> &failures,
+                              Open open) {
+  using Handle = decltype(open(std::declval<CaptureInterface &>()));
+  struct Opened {
+    CaptureInterface iface;
+    Handle handle;
+  };
+  std::vector<Opened> opened;
+  opened.reserve(names.size());
+  for (auto it = names.begin(); it != names.end(); ++it)
+    if (std::find(names.begin(), it, *it) != it)
+      throw std::invalid_argument("Duplicate recording interface");
+
+  for (const auto &name : names) {
+    auto it = std::find_if(available.begin(), available.end(),
+                           [&](const auto &i) { return i.name == name; });
+    if (it == available.end()) {
+      failures.push_back({name, "Selected Npcap interface is unavailable"});
+      continue;
+    }
+    if (!it->operational) {
+      failures.push_back({name, "Selected Npcap interface is down"});
+      continue;
+    }
+    CaptureInterface iface = *it;
+    iface.id = uint32_t(opened.size());
+    try {
+      auto handle = open(iface);
+      opened.push_back({std::move(iface), std::move(handle)});
+    } catch (const InterfaceOpenError &e) {
+      failures.push_back({name, e.what()});
+    }
+  }
+  if (std::none_of(opened.begin(), opened.end(),
+                   [](const auto &i) { return !i.iface.loopback; })) {
+    std::string message = "未能打开可解析的非回环采集网卡";
+    for (const auto &failure : failures)
+      message += "\n" + failure.name + " - " + failure.error;
+    throw std::runtime_error(message);
+  }
+  return opened;
+}
+} // namespace driver_detail
 // Query never opens an interface. Enumeration and start belong only to an
 // explicit recording action. Callback runs concurrently on interface workers;
 // it must be thread-safe and must not call stop().

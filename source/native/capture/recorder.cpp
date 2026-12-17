@@ -1,5 +1,6 @@
 #include "recorder.hpp"
 #include "sockets.hpp"
+#include "lobby_tcp.hpp"
 #include "decoder_checkpoint.hpp"
 #include "local_decoder.hpp"
 #include "settlement.hpp"
@@ -94,18 +95,20 @@ struct Decode {
   std::condition_variable changed;
   std::deque<Json::Array> queued;
   std::size_t pending_bytes = 0;
-  uint64_t decoded_through = 0;
+  uint64_t decoded_through = 0, decoded_messages = 0;
   std::atomic_bool cancel{false}, initialized{false};
   bool draining = false, complete = false, exhausted = false;
   std::string error, checkpoint_warning;
   Json recovery;
   std::thread thread;
   std::set<std::string> seen;
+  std::deque<std::string> recent_events;
   std::vector<RecordingSegment> files;
   fs::path session;
   std::unique_ptr<std::FILE, decltype(&std::fclose)> messages{nullptr, &std::fclose};
   std::atomic_uint64_t maps{0};
-  SettlementWindow map_window;
+  std::vector<SettlementWindow> map_windows;
+  std::set<std::string> map_identities;
   std::set<std::string> map_connections;
 
   explicit Decode(const RecordOptions &options)
@@ -114,8 +117,8 @@ struct Decode {
     if (!messages) throw std::runtime_error("无法创建实时解码日志");
     const auto executable = options.test_decoder_executable.empty()
                                 ? capture_executable() : options.test_decoder_executable;
-    thread = std::thread([this, executable, live = options.mode == "rewards"] {
-      run(executable, live);
+    thread = std::thread([this, executable, mode = options.mode] {
+      run(executable, mode);
     });
   }
 
@@ -126,10 +129,11 @@ struct Decode {
     return bytes;
   }
 
-  void run(const fs::path &executable, bool live) {
+  void run(const fs::path &executable, const std::string &mode) {
     try {
       LocalDecoder decoder(executable);
       DecoderCheckpoint checkpoint(session);
+      const bool streaming = mode != "map";
       unsigned number = 0;
       for (;;) {
         Json::Array batch;
@@ -141,7 +145,7 @@ struct Decode {
           batch = std::move(queued.front());
           queued.pop_front();
         }
-        Json message = Object{{"batch", double(number)}, {"mode", live ? "rewards" : "map"},
+        Json message = Object{{"batch", double(number)}, {"mode", mode},
                               {"packets", std::move(batch)}};
         if (number == 0 && !checkpoint.hints().empty()) message["hints"] = checkpoint.hints();
         const auto response = decoder.transact(message, &cancel);
@@ -154,7 +158,7 @@ struct Decode {
         }
 
         const Json &packets = std::as_const(message)["packets"];
-        const bool map_ready = !live && response["status"].string() == "map_ready";
+        const bool map_ready = !streaming && response["status"].string() == "map_ready";
         auto through = packets.array().back()["frame"].number();
         Json::Array events;
         if (map_ready) {
@@ -170,11 +174,11 @@ struct Decode {
           events.emplace_back(Object{{"messageType", 30}, {"map", map}, {"captureFrame", (*it)["frame"]},
                                      {"epoch", (*it)["time"]}, {"direction", (*it)["direction"]}});
         } else {
-          require_decoder(response["status"].string() == (live ? "streaming" : "pending") &&
+          require_decoder(response["status"].string() == (streaming ? "streaming" : "pending") &&
                               response["nextBatch"].number(-1) == number + 1 &&
                               response["acceptedThroughFrame"].number(-1) == through,
                           "本地解码批次确认无效");
-          if (live) {
+          if (streaming) {
             require_decoder(response["events"].is_array() && response["events"].array().size() <= 4096,
                             "本地解码事件列表无效");
             events = response["events"].array();
@@ -188,18 +192,23 @@ struct Decode {
           const auto frame = candidate["captureFrame"].number();
           const auto epoch = candidate["epoch"].number();
           const auto direction = candidate["direction"].string();
-          require_decoder(candidate.is_object() && integer(candidate["messageType"]) &&
+          const auto control = candidate["connectionControl"].number();
+          const bool valid_type = candidate.contains("connectionControl")
+              ? streaming && (control == 5 || control == 6) && candidate.object().size() == 5 &&
+                    !candidate["connection"].string().empty()
+              : integer(candidate["messageType"]);
+          require_decoder(candidate.is_object() && valid_type &&
                               integer(candidate["captureFrame"]) && frame > 0 && frame <= through &&
                               std::isfinite(epoch) && epoch > 0 &&
                               (direction == "inbound" || direction == "outbound") &&
-                              (!live || std::holds_alternative<std::string>(candidate["connection"].value)),
+                              (!streaming || std::holds_alternative<std::string>(candidate["connection"].value)),
                           "本地解码事件字段无效");
           auto identity = std::get<Json::Object>(event.value);
           for (auto field : {"source", "decodedAt", "utc", "eventId"}) identity.erase(field);
           const auto hash = sha256_text(Json(std::move(identity)).dump());
           event["eventId"] = hash + ":" + std::to_string(ordinals[hash]++);
-          if (live) event["decodedAt"] = wall_time();
-          event["source"] = live ? "local-rewards" : "local-init";
+          if (streaming) event["decodedAt"] = wall_time();
+          event["source"] = mode == "rewards" ? "local-rewards" : "local-init";
           event["utc"] = utc_time(epoch);
         }
         for (const auto &event : events) {
@@ -210,7 +219,8 @@ struct Decode {
         if (checkpoint_warning.empty()) {
           try {
             checkpoint.observe(response["checkpoint"]);
-            if (map_ready) checkpoint.save();
+            if (std::any_of(events.begin(), events.end(), [](const Json &row) { return row["map"].is_object(); }))
+              checkpoint.save();
           } catch (const std::runtime_error &e) {
             std::lock_guard<std::mutex> lock(mutex);
             checkpoint_warning = e.what();
@@ -296,6 +306,7 @@ struct Decode {
   Json diagnostics() {
     std::lock_guard<std::mutex> lock(mutex);
     return Object{{"backend", "local-process"}, {"acceptedThroughFrame", double(decoded_through)},
+                  {"decodedMessages", double(decoded_messages)},
                   {"queuedBatches", double(queued.size())}, {"liveDecoding", !complete && !draining},
                   {"complete", complete && error.empty() && !exhausted}, {"recovery", recovery},
                   {"error", error.empty() ? Json() : Json(error)},
@@ -334,35 +345,46 @@ struct Decode {
     if (fwrite(line.data(), 1, line.size(), messages.get()) != line.size() ||
         fflush(messages.get()) != 0 || _commit(_fileno(messages.get())) != 0)
       throw std::runtime_error("实时解码日志写入失败");
-    if (!id.empty())
+    if (!id.empty()) {
       seen.insert(id);
+      recent_events.push_back(id);
+      if (recent_events.size() > 4096) {
+        seen.erase(recent_events.front());
+        recent_events.pop_front();
+      }
+    }
     const auto epoch = event["epoch"].number();
     std::lock_guard<std::mutex> lock(mutex);
+    ++decoded_messages;
     if (event["map"].is_object()) {
       const auto &m = event["map"];
-      auto identity = Json(Json::Array{m["sessionTag"].string().empty() ? event["connection"] : m["sessionTag"],
-                                       m["template"],m["seed"]}).dump();
-      if (identity != map_window.mapIdentity && epoch >= map_window.mapEpoch) {
-        map_window = {};
-        map_window.mapIdentity = identity;
-        map_window.mapEpoch = epoch;
-        map_window.mapTemplate = int(m["template"].number());
+      const auto identity = Json(Json::Array{m["sessionTag"].string().empty() ? event["connection"] : m["sessionTag"],
+                                             m["template"], m["seed"]}).dump();
+      if (map_windows.empty() || (epoch >= map_windows.back().mapEpoch && !map_identities.count(identity))) {
+        if (!map_windows.empty()) map_windows.back().nextMapEpoch = epoch;
+        SettlementWindow window;
+        window.mapIdentity = identity;
+        window.mapEpoch = epoch;
+        window.mapTemplate = int(m["template"].number());
+        map_windows.push_back(std::move(window));
+        map_identities.insert(identity);
         map_connections.clear();
       }
-      if (identity==map_window.mapIdentity) map_connections.insert(event["connection"].string());
+      if (identity == map_windows.back().mapIdentity) map_connections.insert(event["connection"].string());
       ++maps;
       initialized = true;
     }
-    if (!map_window.firstDay && map_window.mapEpoch && epoch >= map_window.mapEpoch &&
-        map_connections.count(event["connection"].string()))
+    if (map_windows.empty() || !map_connections.count(event["connection"].string())) return;
+    auto &window = map_windows.back();
+    if (!window.firstDay && epoch >= window.mapEpoch)
       for (const auto &flag : event["flags"].array())
         if (flag[0].number() == 7500 && (flag[1].boolean() || flag[1].number() == 1))
-          map_window.firstDay = epoch;
+          window.firstDay = epoch;
   }
 
-  SettlementWindow match_window() {
+  std::vector<SettlementWindow> match_windows() {
     std::lock_guard<std::mutex> lock(mutex);
-    return map_window;
+    return map_windows;
   }
 };
 } // namespace
@@ -390,6 +412,7 @@ int record(const RecordOptions &opt) {
   };
   const auto status_file = opt.directory / L"status.json";
   Json status = Object{{"observer", "native"},
+                       {"stopAfterSettlement", opt.stop_after_settlement},
                        {"supervisorPid", double(GetCurrentProcessId())},
                        {"state", "starting"}};
   auto report = [&](const std::string &state) {
@@ -404,19 +427,15 @@ int record(const RecordOptions &opt) {
     if (!access["allowed"].boolean() || access["requiresElevation"].boolean())
       throw std::runtime_error(access["reason"].string());
     auto bindings = game_sockets();
+    status["gamePresent"] = bindings.game_present;
     Inbox inbox;
     NpcapDriver driver;
     auto ifaces = driver.selectInterfaces(bindings.local_addresses,
                                           bindings.remote_addresses);
-    std::vector<std::string> names, addresses;
-    for (const auto &i : ifaces) {
-      names.push_back(i.name);
-      addresses.insert(addresses.end(), i.addresses.begin(), i.addresses.end());
-    }
-    std::sort(addresses.begin(), addresses.end());
-    addresses.erase(std::unique(addresses.begin(), addresses.end()),
-                    addresses.end());
-    if (names.empty())
+    std::vector<std::string> requested;
+    for (const auto &i : ifaces)
+      requested.push_back(i.name);
+    if (requested.empty())
       throw std::runtime_error("未找到可用采集网卡");
     if (fs::exists(opt.stop_file)) {
       status["reason"] = "stop_requested";
@@ -426,9 +445,23 @@ int record(const RecordOptions &opt) {
     std::unique_ptr<Decode> decoder;
     if (opt.mode != "raw")
       decoder = std::make_unique<Decode>(opt);
-    auto opened =
-        driver.start(names, [&](Packet p) { inbox.receive(std::move(p)); });
+    std::vector<CaptureInterface> opened;
+    try {
+      opened = driver.start(requested, [&](Packet p) { inbox.receive(std::move(p)); });
+    } catch (const std::runtime_error &) {
+      // Startup can fail before a manifest exists. Keep the selection
+      // evidence in status.json without recording socket addresses.
+      Json candidates = Json::Array{};
+      for (const auto &i : ifaces)
+        candidates.array().emplace_back(Object{{"interface", i.name}, {"physical", i.physical},
+                                               {"loopback", i.loopback}, {"reasons", strings(i.selectionReasons)}});
+      status["startupInterfaces"] = std::move(candidates);
+      throw;
+    }
+    std::vector<std::string> names, addresses;
     for (auto &i : opened) {
+      names.push_back(i.name);
+      addresses.insert(addresses.end(), i.addresses.begin(), i.addresses.end());
       auto it =
           std::find_if(ifaces.begin(), ifaces.end(), [&](const auto &chosen) {
             return chosen.name == i.name;
@@ -436,6 +469,12 @@ int record(const RecordOptions &opt) {
       if (it != ifaces.end())
         i.selectionReasons = it->selectionReasons;
     }
+    std::sort(addresses.begin(), addresses.end());
+    addresses.erase(std::unique(addresses.begin(), addresses.end()), addresses.end());
+    Json unopened = Json::Array{};
+    for (const auto &failure : driver.snapshot().openFailures)
+      unopened.array().emplace_back(Object{{"interface", failure.name}, {"error", failure.error}});
+    access["unopenedInterfaces"] = unopened;
     PcapngWriter writer(opt.directory, opened, opt.segment_byte_limit);
     Json interfaces = Json::Array{};
     for (const auto &i : opened)
@@ -482,20 +521,29 @@ int record(const RecordOptions &opt) {
     processor.observe_sockets(bindings.udp, 0);
     uint64_t input = 0, saved = 0, savedDatagrams = 0, candidates = 0, unknown_direction = 0;
     double deadline = 0, refresh = 0, last_sockets = -100, first_packet = 0, last_packet = 0;
-    double next_result_check = 0;
+    uint64_t framed_candidates = 0;
+    double next_result_check = 0, next_route_check = 5, last_match = 0;
+    bool route_changed = false;
+    std::string route_check_error;
+    std::vector<std::string> uncovered;
+    std::future<std::vector<CaptureInterface>> route_query;
     std::future<Json> result_query;
     std::set<std::string> settled;
+    std::set<std::string> settled_maps;
     const auto save_file = active_result_save();
     std::string reason, previous_sockets;
     bool decode = bool(decoder);
     Json::Array decode_batch;
-      auto flush_batch = [&] {
+    auto flush_batch = [&] {
       if (decoder && !decode_batch.empty())
         decoder->append(std::move(decode_batch), writer.segments());
       decode_batch.clear();
     };
     auto consume = [&](PacketBatch batch) {
-      savedDatagrams += batch.acceptedDatagrams;
+      if (batch.acceptedDatagrams) {
+        savedDatagrams += batch.acceptedDatagrams;
+        last_match = seconds();
+      }
       for (auto &p : batch.accepted) {
         Packet disk;
         disk.interfaceId = p.interface_id;
@@ -527,6 +575,8 @@ int record(const RecordOptions &opt) {
           directions << evidence.dump() << '\n';
         if (r.direction == Direction::unknown)
           ++unknown_direction;
+        if (!r.skip_upload)
+          ++framed_candidates;
         if (decode && !r.skip_upload) {
           decode_batch.push_back(decoder_packet(r));
           ++candidates;
@@ -579,11 +629,19 @@ int record(const RecordOptions &opt) {
                  {"candidates", double(candidates)},
                  {"unresolvedDirection", double(unknown_direction)},
                  {"mapMessages", decoder ? double(decoder->maps.load()) : 0.}};
-      if (!decode) {
-        status["mapDecoder"]["state"] = !decoder ? "local_recording" :
-            opt.mode == "rewards" ? "settled_recording_raw" : "initialized_recording_raw";
+      if (!decoder) {
+        status["mapDecoder"]["state"] = "local_recording";
         status["mapDecoder"]["liveDecoding"] = false;
       }
+      status["networkCapture"] = Object{{"matchedDatagrams", double(savedDatagrams)},
+                                        {"candidates", double(framed_candidates)},
+                                        {"routeChanged", route_changed},
+                                        {"uncoveredInterfaces", strings(uncovered)},
+                                        {"unopenedInterfaces", unopened}};
+      if (savedDatagrams)
+        status["networkCapture"]["secondsSinceMatch"] = std::max(0., seconds() - last_match);
+      if (!route_check_error.empty())
+        status["networkCapture"]["routeCheckError"] = route_check_error;
       status["packetFilter"] = Object{{"savedPackets", double(saved)},
                                       {"savedUdpPackets", double(saved)},
                                       {"savedDatagrams", double(savedDatagrams)},
@@ -618,25 +676,63 @@ int record(const RecordOptions &opt) {
                                .count();
       append_line(opt.directory / L"events.jsonl", row);
     };
+    auto settlement_windows = [&] {
+      auto windows = decoder ? decoder->match_windows() : std::vector<SettlementWindow>{};
+      if (windows.empty() && (!decoder || opt.stop_after_settlement)) windows.emplace_back();
+      const auto observed = wall_time();
+      for (auto &window : windows) {
+        window.firstPacket = first_packet;
+        window.lastPacket = window.nextMapEpoch ? std::min(last_packet, window.nextMapEpoch) : last_packet;
+        window.observedThrough = window.nextMapEpoch ? std::min(observed, window.nextMapEpoch) : observed;
+      }
+      return windows;
+    };
+    auto accept_results = [&](const Json &records) {
+      for (const auto &window : settlement_windows()) {
+        if (settled_maps.count(window.mapIdentity)) continue;
+        auto outcome = match_settlement(records, window, bool(opt.test_results) || !save_file.empty(), settled);
+        if (!outcome.is_object()) continue;
+        settled.insert(outcome["key"].string());
+        settled_maps.insert(window.mapIdentity);
+        outcome["observedEpoch"] = wall_time();
+        outcome["throughFrame"] = double(saved);
+        status["outcome"] = outcome;
+        append_line(opt.directory / L"settlements.jsonl", outcome);
+        write_event("expedition_settled", outcome);
+        if (reason.empty() && opt.stop_after_settlement) {
+          reason = "settlement";
+          if (opt.mode == "rewards") {
+            decoder->end_input_at(saved);
+            decode = false;
+          }
+          break;
+        }
+      }
+    };
+    auto earliest_result = [&] {
+      double earliest = 0;
+      for (const auto &window : settlement_windows()) {
+        if (settled_maps.count(window.mapIdentity) || (save_file.empty() && !opt.test_results && !window.firstDay))
+          continue;
+        const double since = window.firstDay ? window.firstDay - 1 : std::max(window.mapEpoch, first_packet);
+        if (!earliest || since < earliest) earliest = since;
+      }
+      return earliest;
+    };
+    auto read_results = [save_file, source = opt.test_results](double since) {
+      return source ? source(since) : saved_results_since(since, save_file);
+    };
     write_event("capture_supervisor_started");
     write_event("clock_anchor");
+    LobbyTcpLog lobby;
     double last_anchor = seconds(), last_epoch = wall_time();
     while (reason.empty()) {
       if (fs::exists(opt.stop_file) || fs::exists(opt.directory / L"STOP"))
         reason = "stop_requested";
       if (deadline && seconds() >= deadline)
         reason = "duration_limit";
-      if (decode && decoder->initialized && opt.mode != "rewards") {
-        if (opt.mode == "map")
-          reason = "map_initialized";
-        else {
-          flush_batch();
-          decode = false;
-          decoder->end_input();
-          write_event("map_initialized_recording_continues",
-                      Object{{"liveDecoding", false}});
-        }
-      }
+      if (reason.empty() && opt.mode == "map" && decoder->initialized)
+        reason = "map_initialized";
       feed(inbox.take(reason.empty()));
       consume(processor.drain(seconds()));
       flush_batch();
@@ -646,35 +742,15 @@ int record(const RecordOptions &opt) {
         break;
       }
       if (seconds() >= refresh) {
-        if (first_packet && settled.empty() && (opt.test_decoder_executable.empty() || opt.test_results)) {
-          auto window = decoder ? decoder->match_window() : SettlementWindow{};
-          window.firstPacket=first_packet;
-          window.lastPacket=last_packet;
-          window.observedThrough=wall_time();
-          if (result_query.valid() && result_query.wait_for(0s)==std::future_status::ready) {
-            auto outcome=result_query.get();
-            if (outcome.is_object() && outcome["mapIdentity"].string()==window.mapIdentity) {
-              settled.insert(outcome["key"].string());
-              outcome["observedEpoch"]=wall_time();
-              outcome["throughFrame"]=double(saved);
-              if (decode && opt.mode=="rewards") {
-                decoder->end_input_at(saved);
-                decode=false;
-              }
-              status["outcome"]=outcome;
-              append_line(opt.directory/L"settlements.jsonl",outcome);
-              write_event("expedition_settled",outcome);
-              if (reason.empty() && opt.stop_after_settlement) reason="settlement";
+        if (first_packet && (opt.test_decoder_executable.empty() || opt.test_results)) {
+          if (result_query.valid() && result_query.wait_for(0s) == std::future_status::ready)
+            accept_results(result_query.get());
+          if (reason.empty() && !result_query.valid() && seconds() >= next_result_check) {
+            const double since = earliest_result();
+            if (since) {
+              next_result_check = seconds() + 2;
+              result_query = std::async(std::launch::async, read_results, since);
             }
-          }
-          if (settled.empty() && !result_query.valid() && seconds()>=next_result_check) {
-            next_result_check=seconds()+2;
-            result_query=std::async(std::launch::async,[window,save_file,settled,source=opt.test_results]{
-              if (source) return match_settlement(source(window.firstPacket),window,true,settled);
-              if (save_file.empty() && !window.firstDay) return Json{};
-              auto records=saved_results_since(window.firstDay ? window.firstDay-1 : window.firstPacket,save_file);
-              return match_settlement(records,window,!save_file.empty(),settled);
-            });
           }
         }
         auto stats = driver.snapshot();
@@ -699,8 +775,52 @@ int record(const RecordOptions &opt) {
           last_anchor = elapsed;
           last_epoch = epoch;
         }
-        bindings = game_sockets();
+        const bool observe_tcp = opt.lobby_tcp && reason.empty();
+        bindings = game_sockets(observe_tcp);
+        if (observe_tcp) lobby.sample(opt.directory, bindings);
         processor.observe_sockets(bindings.udp, seconds());
+        if (route_query.valid() && route_query.wait_for(0s) == std::future_status::ready) {
+          auto previous = uncovered;
+          bool was_changed = route_changed;
+          try {
+            auto current = route_query.get();
+            bool covered = false;
+            uncovered.clear();
+            for (const auto &i : current) {
+              if (i.loopback) continue;
+              if (std::find(names.begin(), names.end(), i.name) != names.end())
+                covered = true;
+              else
+                uncovered.push_back(i.name);
+            }
+            std::sort(uncovered.begin(), uncovered.end());
+            // A candidate already reported as unavailable at startup is not a route change.
+            route_changed = !covered || std::any_of(uncovered.begin(), uncovered.end(),
+                [&](const auto &name) { return std::find(requested.begin(), requested.end(), name) == requested.end(); });
+            route_check_error.clear();
+          } catch (const NoConnectedInterface &) {
+            uncovered.clear();
+            route_changed = true;
+            route_check_error.clear();
+          } catch (const std::runtime_error &e) {
+            route_check_error = e.what();
+          }
+          if (was_changed != route_changed || (route_changed && previous != uncovered))
+            write_event("capture_route_changed",
+                        Object{{"routeChanged", route_changed}, {"uncoveredInterfaces", strings(uncovered)}});
+        }
+        if (reason.empty() && !route_query.valid() && elapsed >= next_route_check && bindings.game_present) {
+          // Enumeration can block. Use a separate control instance so the recorder keeps draining packets.
+          try {
+            route_query = std::async(std::launch::async,
+                [local = bindings.route_addresses, remote = bindings.remote_addresses] {
+                  return NpcapDriver{}.selectInterfaces(local, remote);
+                });
+          } catch (const std::system_error &e) {
+            route_check_error = e.what();
+          }
+          next_route_check = elapsed + (savedDatagrams && elapsed - last_match < 5 ? 15 : 5);
+        }
         auto evidence = bindings.evidence;
         evidence["localAddresses"] = strings(addresses);
         auto key = evidence.dump();
@@ -754,6 +874,10 @@ int record(const RecordOptions &opt) {
       }
     }
     if (decoder) decoder->finish();
+    if (result_query.valid() && reason != "settlement") accept_results(result_query.get());
+    if (first_packet && reason != "settlement" && (opt.test_decoder_executable.empty() || opt.test_results)) {
+      if (const double since = earliest_result(); since) accept_results(read_results(since));
+    }
     publish_status(final_stats);
     status["captureArchives"] = Json::Array{};
     if (archive.is_object()) {
