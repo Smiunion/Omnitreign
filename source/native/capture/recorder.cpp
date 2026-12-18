@@ -879,6 +879,16 @@ int record(const RecordOptions &opt) {
       if (const double since = earliest_result(); since) accept_results(read_results(since));
     }
     publish_status(final_stats);
+    // A subsequent recording can rule out a rejoin without replaying this journal.
+    if (decoder) {
+      const auto windows = decoder->match_windows();
+      std::error_code ec;
+      const auto bytes = fs::file_size(opt.directory / L"decoded-maps.jsonl", ec);
+      if (!windows.empty() && !ec) {
+        status["mapDecoder"]["lastMapIdentity"] = windows.back().mapIdentity;
+        status["mapDecoder"]["journalBytes"] = double(bytes);
+      }
+    }
     status["captureArchives"] = Json::Array{};
     if (archive.is_object()) {
       status["captureArchive"] = archive;
