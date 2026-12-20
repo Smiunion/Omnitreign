@@ -4,19 +4,19 @@
 
 Omnitreign 是 Smillick 为《艾尔登法环 黑夜君临》玩家制作的 Windows 对局录制与复盘工具.
 
-[下载 0.97 Windows x64](https://github.com/Smiunion/Omnitreign/releases/download/v0.97/Omnitreign-0.97-Windows-x64.zip) · [遗物抽取图文教程](https://omnitreign.smillick.org/relics) · [更新日志](CHANGELOG.md) · [网卡诊断](#网卡诊断)
+[下载 0.97.1 Windows x64](https://github.com/Smiunion/Omnitreign/releases/download/v0.97.1/Omnitreign-0.97.1-Windows-x64.zip) · [遗物抽取图文教程](https://omnitreign.smillick.org/relics) · [更新日志](CHANGELOG.md) · [网卡诊断](#网卡诊断)
 
-## 更新到 0.97
+## 更新到 0.97.1
 
-**请下载 [Omnitreign-0.97-Windows-x64.zip](https://github.com/Smiunion/Omnitreign/releases/download/v0.97/Omnitreign-0.97-Windows-x64.zip) 完整包.** 退出旧版和后台采集, 把全部文件解压到新文件夹, 再打开 `Omnitreign.exe`. 如果录制保存在旧目录, 请保留旧目录, 在设置中选回原录制路径.
+0.97 用户可在客户端首页点击"检查更新". 文件完整时会自动下载增量包, 支持分片下载和断点续传.
 
-旧版也可以在首页点击"检查更新". 如下载中断, 请直接从 GitHub 下载完整包. 安装 0.97 后, 后续更新支持分片下载和断点续传.
+首次安装或手动更新请下载 [Windows x64 完整包](https://github.com/Smiunion/Omnitreign/releases/download/v0.97.1/Omnitreign-0.97.1-Windows-x64.zip), 退出旧版和后台采集, 将全部文件解压到新文件夹, 再打开 `Omnitreign.exe`. 如果录制保存在旧目录, 请保留旧目录并在设置中选回原路径.
 
 ## 遗物抽取
 
 在"系统设置 > 功能"确认 Relics 可用, 到"采集与本地数据"开启遗物种子解析. 回圆桌后, 在"遗物抽取"里校准位置, 选择目标和规划路线. 公开版不读取游戏存档.
 
-半自动和自动选品需要按 **Win+G** 打开并固定 **Omnitreign Relics** 悬浮窗. 购买数量和付款由你确认. [从设置到确认购买的图文教程](https://omnitreign.smillick.org/relics)
+半自动和自动选品需要按 **Win+G** 打开并固定 **Omnitreign Relics** 悬浮窗. 换店超时后请手动进入目标商店的商品第一栏, 再按 F3 继续. 目前使用自动选品需要将游戏语言切换为简体中文. 购买数量和付款由你确认. [从设置到确认购买的图文教程](https://omnitreign.smillick.org/relics)
 
 ## 当前功能
 
