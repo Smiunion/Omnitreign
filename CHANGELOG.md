@@ -1,5 +1,11 @@
 # 更新日志
 
+## 0.97
+
+- 新增独立组件 Relics, 支持地图种子推算, 商店遗物出率测算, 遗物仓库, 组别确认, 路径规划和自动选品. [遗物抽取图文教程](https://omnitreign.smillick.org/relics)
+- 半自动和自动选品需要按 Win+G 打开并固定 Omnitreign Relics 悬浮窗. 数量和付款由你确认.
+- 更新器支持分片下载和断点续传. 从旧版升级建议下载 [0.97 完整包](https://github.com/Smiunion/Omnitreign/releases/download/v0.97/Omnitreign-0.97-Windows-x64.zip) 并解压到新目录.
+
 ## 0.96.2
 
 - 加快连续录制时的出图速度. 收到下一局的地图初始化后, 直接显示地图和摘要.

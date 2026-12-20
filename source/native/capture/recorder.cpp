@@ -4,20 +4,24 @@
 #include "decoder_checkpoint.hpp"
 #include "local_decoder.hpp"
 #include "settlement.hpp"
-#include "../core/saved_result.hpp"
 #include <windows.h>
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
+#include <ctime>
 #include <deque>
 #include <fstream>
 #include <future>
+#include <iomanip>
 #include <memory>
 #include <cstdio>
 #include <io.h>
 #include <mutex>
+#include <regex>
 #include <set>
+#include <sstream>
 #include <thread>
 #include <utility>
 
@@ -29,6 +33,91 @@ using Object = Json::Object;
 Json strings(const std::vector<std::string> &v) {
   return Json::Array(v.begin(), v.end());
 }
+
+fs::path steam_log() {
+  wchar_t steam[32768];
+  DWORD size = sizeof(steam);
+  if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath",
+                   RRF_RT_REG_SZ, nullptr, steam, &size) == ERROR_SUCCESS && *steam)
+    return fs::path(steam) / L"logs/streaming_log.txt";
+  return L"C:/Program Files (x86)/Steam/logs/streaming_log.txt";
+}
+
+// Match reward_sequence.start_second on the recording PC, before its Steam
+// log rotates or a replay is opened in a different time zone.
+std::time_t steam_start(const fs::path &path, DWORD pid, double epoch) {
+  std::ifstream log(path, std::ios::binary);
+  if (!log) return 0;
+  const auto target = " process " + std::to_string(pid) + " for gameID 2622380";
+  static const std::regex row(
+      R"(^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]\[[\d.]+\] (Adding|Removing) process \d+ for gameID 2622380\s*$)");
+  std::time_t active = 0;
+  for (std::string line; std::getline(log, line);) {
+    if (line.find(target) == std::string::npos) continue;
+    if (line.rfind("\xef\xbb\xbf", 0) == 0) line.erase(0, 3);
+    std::smatch match;
+    if (!std::regex_match(line, match, row)) continue;
+    std::tm local{};
+    local.tm_isdst = -1;
+    std::istringstream stamp(match[1].str());
+    if (!(stamp >> std::get_time(&local, "%Y-%m-%d %H:%M:%S"))) continue;
+    const auto day = local.tm_mday;
+    const auto when = std::mktime(&local);
+    if (when > 0 && when <= epoch && local.tm_mday == day)
+      active = match[2] == "Adding" ? when : 0;
+  }
+  return log.bad() ? 0 : active;
+}
+
+uint64_t process_created_us(DWORD pid) {
+  HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (!process) return 0;
+  FILETIME created{}, exited{}, kernel{}, user{};
+  const bool ok = GetProcessTimes(process, &created, &exited, &kernel, &user);
+  CloseHandle(process);
+  if (!ok) return 0;
+  const uint64_t ticks = uint64_t(created.dwHighDateTime) << 32 | created.dwLowDateTime;
+  return ticks > 116444736000000000ULL ? (ticks - 116444736000000000ULL) / 10 : 0;
+}
+
+DWORD unique_game_pid(const Json &processes) {
+  DWORD pid = 0;
+  for (const auto &[key, name] : processes.object()) {
+    if (name.string() != "nightreign.exe") continue;
+    if (pid) return 0;
+    const auto end = key.data() + key.size();
+    const auto parsed = std::from_chars(key.data(), end, pid);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || !pid) return 0;
+  }
+  return pid;
+}
+
+struct GameStart {
+  DWORD pid = 0;
+  Json value;
+  double retry = 0;
+
+  void add(Json &evidence, double epoch, const fs::path &test_log) {
+    const auto current = unique_game_pid(evidence["processes"]);
+    if (current != pid || (retry && epoch >= retry)) {
+      const bool first = current != pid;
+      pid = current;
+      value = nullptr;
+      retry = 0;
+      if (!pid) return;
+      const auto created = process_created_us(pid);
+      const auto second = std::time_t(created / 1000000);
+      auto steam = steam_start(test_log.empty() ? steam_log() : test_log, pid, epoch);
+      if (steam < second) steam = 0; // A stale log entry can outlive the old PID.
+      if (!steam && first) retry = epoch + 2; // Allow a delayed Steam log flush.
+      if (second > epoch || (!steam && !created)) return;
+      value = Object{{"pid", double(pid)}, {"epoch", double(steam ? steam : second)},
+                     {"source", steam ? "steam" : "process"}};
+      if (created) value["createdUs"] = double(created);
+    }
+    if (value.is_object()) evidence["gameStart"] = value;
+  }
+};
 
 // Share the Python recorder's byte-range lock during upgrades.
 struct CaptureLock {
@@ -107,9 +196,8 @@ struct Decode {
   fs::path session;
   std::unique_ptr<std::FILE, decltype(&std::fclose)> messages{nullptr, &std::fclose};
   std::atomic_uint64_t maps{0};
-  std::vector<SettlementWindow> map_windows;
-  std::set<std::string> map_identities;
-  std::set<std::string> map_connections;
+  SettlementTracker settlements;
+  Json::Array pending_outcomes;
 
   explicit Decode(const RecordOptions &options)
       : session(options.directory),
@@ -353,38 +441,19 @@ struct Decode {
         recent_events.pop_front();
       }
     }
-    const auto epoch = event["epoch"].number();
     std::lock_guard<std::mutex> lock(mutex);
     ++decoded_messages;
     if (event["map"].is_object()) {
-      const auto &m = event["map"];
-      const auto identity = Json(Json::Array{m["sessionTag"].string().empty() ? event["connection"] : m["sessionTag"],
-                                             m["template"], m["seed"]}).dump();
-      if (map_windows.empty() || (epoch >= map_windows.back().mapEpoch && !map_identities.count(identity))) {
-        if (!map_windows.empty()) map_windows.back().nextMapEpoch = epoch;
-        SettlementWindow window;
-        window.mapIdentity = identity;
-        window.mapEpoch = epoch;
-        window.mapTemplate = int(m["template"].number());
-        map_windows.push_back(std::move(window));
-        map_identities.insert(identity);
-        map_connections.clear();
-      }
-      if (identity == map_windows.back().mapIdentity) map_connections.insert(event["connection"].string());
       ++maps;
       initialized = true;
     }
-    if (map_windows.empty() || !map_connections.count(event["connection"].string())) return;
-    auto &window = map_windows.back();
-    if (!window.firstDay && epoch >= window.mapEpoch)
-      for (const auto &flag : event["flags"].array())
-        if (flag[0].number() == 7500 && (flag[1].boolean() || flag[1].number() == 1))
-          window.firstDay = epoch;
+    auto outcome = settlements.observe(event);
+    if (outcome.is_object()) pending_outcomes.push_back(std::move(outcome));
   }
 
-  std::vector<SettlementWindow> match_windows() {
+  Json::Array take_outcomes() {
     std::lock_guard<std::mutex> lock(mutex);
-    return map_windows;
+    return std::exchange(pending_outcomes, Json::Array{});
   }
 };
 } // namespace
@@ -411,8 +480,9 @@ int record(const RecordOptions &opt) {
     return std::chrono::duration<double>(Clock::now() - start).count();
   };
   const auto status_file = opt.directory / L"status.json";
+  const bool stop_on_victory = opt.stop_after_settlement && (opt.mode == "rewards" || opt.mode == "map-full");
   Json status = Object{{"observer", "native"},
-                       {"stopAfterSettlement", opt.stop_after_settlement},
+                       {"stopAfterSettlement", stop_on_victory},
                        {"supervisorPid", double(GetCurrentProcessId())},
                        {"state", "starting"}};
   auto report = [&](const std::string &state) {
@@ -504,7 +574,7 @@ int record(const RecordOptions &opt) {
          !decoder ? "none" : opt.mode == "rewards" ? "local-rewards" : "local-init"},
         {"retainPacketsAfterInitialization", opt.mode == "map-full"},
         {"stopAfterInitialization", opt.mode == "map"},
-        {"stopAfterSettlement", opt.stop_after_settlement},
+        {"stopAfterSettlement", stop_on_victory},
         {"interfaceAddressSnapshot",
          Object{{"addresses", strings(addresses)}, {"details", interfaces}}},
         {"interfaces", strings(names)},
@@ -520,17 +590,13 @@ int record(const RecordOptions &opt) {
     PacketProcessor processor(addresses);
     processor.observe_sockets(bindings.udp, 0);
     uint64_t input = 0, saved = 0, savedDatagrams = 0, candidates = 0, unknown_direction = 0;
-    double deadline = 0, refresh = 0, last_sockets = -100, first_packet = 0, last_packet = 0;
+    double deadline = 0, refresh = 0, last_sockets = -100;
     uint64_t framed_candidates = 0;
-    double next_result_check = 0, next_route_check = 5, last_match = 0;
+    double next_route_check = 5, last_match = 0;
     bool route_changed = false;
     std::string route_check_error;
     std::vector<std::string> uncovered;
     std::future<std::vector<CaptureInterface>> route_query;
-    std::future<Json> result_query;
-    std::set<std::string> settled;
-    std::set<std::string> settled_maps;
-    const auto save_file = active_result_save();
     std::string reason, previous_sockets;
     bool decode = bool(decoder);
     Json::Array decode_batch;
@@ -555,8 +621,6 @@ int record(const RecordOptions &opt) {
         disk.bytes = std::move(p.bytes);
         writer.append(disk);
         ++saved;
-        if (!first_packet) first_packet = p.epoch;
-        last_packet = std::max(last_packet,p.epoch);
         if (!deadline && opt.mode == "map") deadline = seconds() + 900;
       }
       for (const auto &r : batch.candidates) {
@@ -667,6 +731,14 @@ int record(const RecordOptions &opt) {
     unsigned event_sequence = 0;
     auto write_event = [&](const std::string &kind, Json row = Object{}) {
       const auto epoch = wall_time();
+      // Local replay clock. Keep this off the packet and decoder paths.
+      if (kind == "clock_anchor") {
+        LARGE_INTEGER counter{}, frequency{};
+        if (QueryPerformanceCounter(&counter) && QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0) {
+          row["qpcTicks"] = double(counter.QuadPart);
+          row["qpcFrequency"] = double(frequency.QuadPart);
+        }
+      }
       row["kind"] = kind;
       row["eventSequence"] = double(++event_sequence);
       row["utc"] = utc_time(epoch);
@@ -676,55 +748,23 @@ int record(const RecordOptions &opt) {
                                .count();
       append_line(opt.directory / L"events.jsonl", row);
     };
-    auto settlement_windows = [&] {
-      auto windows = decoder ? decoder->match_windows() : std::vector<SettlementWindow>{};
-      if (windows.empty() && (!decoder || opt.stop_after_settlement)) windows.emplace_back();
-      const auto observed = wall_time();
-      for (auto &window : windows) {
-        window.firstPacket = first_packet;
-        window.lastPacket = window.nextMapEpoch ? std::min(last_packet, window.nextMapEpoch) : last_packet;
-        window.observedThrough = window.nextMapEpoch ? std::min(observed, window.nextMapEpoch) : observed;
-      }
-      return windows;
-    };
-    auto accept_results = [&](const Json &records) {
-      for (const auto &window : settlement_windows()) {
-        if (settled_maps.count(window.mapIdentity)) continue;
-        auto outcome = match_settlement(records, window, bool(opt.test_results) || !save_file.empty(), settled);
-        if (!outcome.is_object()) continue;
-        settled.insert(outcome["key"].string());
-        settled_maps.insert(window.mapIdentity);
-        outcome["observedEpoch"] = wall_time();
-        outcome["throughFrame"] = double(saved);
+    auto publish_outcomes = [&] {
+      if (!decoder) return;
+      for (const auto &outcome : decoder->take_outcomes()) {
         status["outcome"] = outcome;
         append_line(opt.directory / L"settlements.jsonl", outcome);
         write_event("expedition_settled", outcome);
-        if (reason.empty() && opt.stop_after_settlement) {
+        if (reason.empty() && stop_on_victory) {
           reason = "settlement";
-          if (opt.mode == "rewards") {
-            decoder->end_input_at(saved);
-            decode = false;
-          }
-          break;
+          decoder->end_input_at(saved);
+          decode = false;
         }
       }
-    };
-    auto earliest_result = [&] {
-      double earliest = 0;
-      for (const auto &window : settlement_windows()) {
-        if (settled_maps.count(window.mapIdentity) || (save_file.empty() && !opt.test_results && !window.firstDay))
-          continue;
-        const double since = window.firstDay ? window.firstDay - 1 : std::max(window.mapEpoch, first_packet);
-        if (!earliest || since < earliest) earliest = since;
-      }
-      return earliest;
-    };
-    auto read_results = [save_file, source = opt.test_results](double since) {
-      return source ? source(since) : saved_results_since(since, save_file);
     };
     write_event("capture_supervisor_started");
     write_event("clock_anchor");
     LobbyTcpLog lobby;
+    GameStart game_start;
     double last_anchor = seconds(), last_epoch = wall_time();
     while (reason.empty()) {
       if (fs::exists(opt.stop_file) || fs::exists(opt.directory / L"STOP"))
@@ -742,17 +782,7 @@ int record(const RecordOptions &opt) {
         break;
       }
       if (seconds() >= refresh) {
-        if (first_packet && (opt.test_decoder_executable.empty() || opt.test_results)) {
-          if (result_query.valid() && result_query.wait_for(0s) == std::future_status::ready)
-            accept_results(result_query.get());
-          if (reason.empty() && !result_query.valid() && seconds() >= next_result_check) {
-            const double since = earliest_result();
-            if (since) {
-              next_result_check = seconds() + 2;
-              result_query = std::async(std::launch::async, read_results, since);
-            }
-          }
-        }
+        publish_outcomes();
         auto stats = driver.snapshot();
         for (const auto &i : stats.interfaces)
           if (!i.error.empty())
@@ -830,6 +860,7 @@ int record(const RecordOptions &opt) {
           last_sockets = seconds();
           evidence["epoch"] = wall_time();
           evidence["utc"] = utc_time(evidence["epoch"].number());
+          game_start.add(evidence, evidence["epoch"].number(), opt.test_steam_log);
           append_line(opt.directory / L"sockets.jsonl", evidence);
         }
         directions.flush();
@@ -874,18 +905,15 @@ int record(const RecordOptions &opt) {
       }
     }
     if (decoder) decoder->finish();
-    if (result_query.valid() && reason != "settlement") accept_results(result_query.get());
-    if (first_packet && reason != "settlement" && (opt.test_decoder_executable.empty() || opt.test_results)) {
-      if (const double since = earliest_result(); since) accept_results(read_results(since));
-    }
+    publish_outcomes();
     publish_status(final_stats);
-    // A subsequent recording can rule out a rejoin without replaying this journal.
+    // An exact journal length lets a later recording reject an unrelated map.
     if (decoder) {
-      const auto windows = decoder->match_windows();
+      const auto identity = decoder->settlements.map_identity();
       std::error_code ec;
       const auto bytes = fs::file_size(opt.directory / L"decoded-maps.jsonl", ec);
-      if (!windows.empty() && !ec) {
-        status["mapDecoder"]["lastMapIdentity"] = windows.back().mapIdentity;
+      if (!identity.empty() && !ec) {
+        status["mapDecoder"]["lastMapIdentity"] = identity;
         status["mapDecoder"]["journalBytes"] = double(bytes);
       }
     }

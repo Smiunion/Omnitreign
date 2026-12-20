@@ -4,15 +4,19 @@
 
 Omnitreign 是 Smillick 为《艾尔登法环 黑夜君临》玩家制作的 Windows 对局录制与复盘工具.
 
-[下载 0.96.2 Windows x64](https://github.com/Smiunion/Omnitreign/releases/download/v0.96.2/Omnitreign-0.96.2-Windows-x64.zip) · [更新日志](CHANGELOG.md) · [网卡诊断](#网卡诊断)
+[下载 0.97 Windows x64](https://github.com/Smiunion/Omnitreign/releases/download/v0.97/Omnitreign-0.97-Windows-x64.zip) · [遗物抽取图文教程](https://omnitreign.smillick.org/relics) · [更新日志](CHANGELOG.md) · [网卡诊断](#网卡诊断)
 
-## 更新到 0.96.2
+## 更新到 0.97
 
-连续录制时, 击败夜王或确认本局结算后会清空实时地图和掉球记录. 收到下一局的地图初始化后, 直接显示新地图和摘要.
+**请下载 [Omnitreign-0.97-Windows-x64.zip](https://github.com/Smiunion/Omnitreign/releases/download/v0.97/Omnitreign-0.97-Windows-x64.zip) 完整包.** 退出旧版和后台采集, 把全部文件解压到新文件夹, 再打开 `Omnitreign.exe`. 如果录制保存在旧目录, 请保留旧目录, 在设置中选回原录制路径.
 
-已安装 0.95, 0.96 或 0.96.1 正式版的玩家可以在首页点击"检查更新", 阅读公告后点"确认更新". 其中 0.96.1 只需下载约 4.65 MB 的增量包. 请等当前对局录制和复盘保存完成后再更新. 客户端会保留录制路径, 快捷键和已有复盘.
+旧版也可以在首页点击"检查更新". 如下载中断, 请直接从 GitHub 下载完整包. 安装 0.97 后, 后续更新支持分片下载和断点续传.
 
-手动更新时, 先退出旧版和后台采集进程, 将完整 ZIP 解压到新目录. 打开新版悬浮窗时会自动检查并升级小组件. 如提示旧版仍被占用, 按 `Win+G` 关闭地图和掉球窗口后重试. 如果对局保存在旧版目录里, 请保留该目录, 并在新版设置中选回原录制路径.
+## 遗物抽取
+
+在"系统设置 > 功能"确认 Relics 可用, 到"采集与本地数据"开启遗物种子解析. 回圆桌后, 在"遗物抽取"里校准位置, 选择目标和规划路线. 公开版不读取游戏存档.
+
+半自动和自动选品需要按 **Win+G** 打开并固定 **Omnitreign Relics** 悬浮窗. 购买数量和付款由你确认. [从设置到确认购买的图文教程](https://omnitreign.smillick.org/relics)
 
 ## 当前功能
 
@@ -20,10 +24,11 @@ Omnitreign 是 Smillick 为《艾尔登法环 黑夜君临》玩家制作的 Win
 - **队伍状态** 开启“全程实时解码”后, 缩略地图用红圈标出当前被锁定的队员, 并在头像下方显示锁定者. 可在“系统设置 > 功能”开启石剑钥匙显示. 数量按遗物, 拾取和开锁记录估算, 商店购买暂未计入.
 - **连续录制** 在“系统设置 > 采集与本地数据”选择“连续录制, 自动分局”. 每局结束后自动分开保存. 同局掉线重连后可继续原有进度.
 - **战绩复盘** 回看三人的路线, 装备, 遗物, 奖励球选择, 倒地救援和夜王战经过. 可查看商人武器的深夜词条, 红武图标, 遗物和金色武器庇佑的数值说明.
+- **遗物出率** 在战绩复盘中选择目标遗物, 点击"测算出率", 估算在商店抽到它的机会.
 
 ## 第一次使用
 
-1. 在 [Releases](https://github.com/Smiunion/Omnitreign/releases/latest) 的 Assets 中选择以 `-Windows-x64.zip` 结尾的完整包. 将整个 ZIP 解压到一个文件夹, 双击 `Omnitreign.exe`. `update-delta.zip` 仅供更新器使用.
+1. 在 [Releases](https://github.com/Smiunion/Omnitreign/releases/latest) 的 Assets 中选择以 `-Windows-x64.zip` 结尾的完整包. 将整个 ZIP 解压到一个文件夹, 双击 `Omnitreign.exe`.
 2. 阅读首页公告并勾选同意. 已有复盘 JSON 可以从“战绩复盘”直接打开.
 3. 录制前, 在“系统设置 > 采集与本地数据”检查 Npcap. 使用加速器或 VPN 时, 先建立连接, 再进入“实时抓包”点击“开始采集”. 客户端会按当前路由选择网卡.
 
@@ -43,7 +48,7 @@ curl.exe -fL "https://npcap.com/dist/npcap-1.90.exe" -o "%TEMP%\npcap-1.90.exe" 
 
 ## 抓包源码
 
-桌面客户端的 C++ 采集入口是 [record()](source/native/capture/recorder.cpp#L402). 它在开始采集时打开网卡, 把读到的报文交给筛选和录制逻辑. 玩家 ZIP 内的 `source/native/capture/` 附有相同的源码.
+桌面客户端的 C++ 采集入口是 [record()](source/native/capture/recorder.cpp#L471). 它在开始采集时打开网卡, 把读到的报文交给筛选和录制逻辑. 玩家 ZIP 内的 `source/native/capture/` 附有相同的源码.
 
 ## 反馈
 
