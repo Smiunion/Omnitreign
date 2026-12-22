@@ -4,27 +4,29 @@
 
 Omnitreign 是 Smillick 为《艾尔登法环 黑夜君临》玩家制作的 Windows 对局录制与复盘工具.
 
-[下载 0.97.3 Windows x64](https://github.com/Smiunion/Omnitreign/releases/download/v0.97.3/Omnitreign-0.97.3-Windows-x64.zip) · [本体使用教程](https://omnitreign.smillick.org/guide) · [遗物抽取图文教程](https://omnitreign.smillick.org/relics) · [更新日志](CHANGELOG.md) · [网卡诊断](#网卡诊断)
+[下载 0.97.4 Windows x64](https://github.com/Smiunion/Omnitreign/releases/download/v0.97.4/Omnitreign-0.97.4-Windows-x64.zip) · [本体使用教程](https://omnitreign.smillick.org/guide) · [遗物抽取图文教程](https://omnitreign.smillick.org/relics) · [更新日志](CHANGELOG.md) · [网卡诊断](#网卡诊断)
 
-## 更新到 0.97.3
+## 更新到 0.97.4
 
-在客户端首页点击"检查更新". 0.97.2 文件完整时只需下载约 8.36 MiB 的增量包. 其他版本或文件不完整时会下载完整包.
+在客户端首页点击"检查更新". 0.97.3 文件完整时只需下载约 8.69 MiB 的增量包. 其他版本或文件不完整时会下载完整包. 本次沿用 Game Bar 小组件 0.97.0.14.
 
-首次安装或手动更新请下载 [Windows x64 完整包](https://github.com/Smiunion/Omnitreign/releases/download/v0.97.3/Omnitreign-0.97.3-Windows-x64.zip), 退出旧版和后台采集, 将全部文件解压到新文件夹, 再打开 `Omnitreign.exe`. 如果录制保存在旧目录, 请保留旧目录并在设置中选回原路径.
+首次安装或手动更新请下载 [Windows x64 完整包](https://github.com/Smiunion/Omnitreign/releases/download/v0.97.4/Omnitreign-0.97.4-Windows-x64.zip), 退出旧版和后台采集, 将全部文件解压到新文件夹, 再打开 `Omnitreign.exe`. 如果录制保存在旧目录, 请保留旧目录并在设置中选回原路径.
 
 ## 遗物抽取
 
-在"系统设置 > 功能"确认 Relics 可用, 在第一局出击前开启遗物种子解析, 选择全程实时解码并开始采集. 回圆桌后先别退出游戏, 到"遗物抽取 > 预设置"导入本进程种子, 再校准位置, 选择目标和规划路线. 公开版不读取游戏存档.
+在"系统设置 > 功能"确认 Relics 可用, 开启遗物种子解析, 选择全程实时解码. **先点开始采集, 再进多人匹配. 第一次采集请不要开单人模式.** 普通模式和深夜深度 1-5 均可用本机生成的奖励球反搜进程种子. 没搜到时查看[复盘总览的提示](https://omnitreign.smillick.org/guide#seed). 回圆桌后先别退出游戏, 到"遗物抽取 > 预设置"导入本进程种子, 再校准位置, 选择目标和规划路线. 公开版不读取游戏存档.
 
-半自动和自动选品需要按 **Win+G** 打开并固定 **Omnitreign Relics** 悬浮窗. 请完整露出左侧商店界面. 换店超时后请手动进入目标商店的商品第一栏, 再按 F3 继续. 目前使用自动选品需要将游戏语言切换为简体中文. 购买数量和付款由你确认. [从设置到确认购买的图文教程](https://omnitreign.smillick.org/relics)
+半自动和自动选品需要按 **Win+G** 打开并固定 **Omnitreign Relics** 悬浮窗. 请完整露出左侧商店界面. 换店超时后请手动进入目标商店的商品第一栏, 再按开始键继续. 目前使用自动选品需要将游戏语言切换为简体中文. 购买数量和付款由你确认. [从设置到确认购买的图文教程](https://omnitreign.smillick.org/relics)
 
-商店全解锁时, 每次切换分类的默认耗数为小壶 69, 收藏家 141. 未全解锁请[按固定遗物的词条数设置](https://omnitreign.smillick.org/relics#refresh).
+商店全解锁时, 每次切换分类的默认耗数为小壶 69, 收藏家 141. 抽取前务必[核对两家商店实际的固定遗物词条数](https://omnitreign.smillick.org/relics#refresh).
 
-当前步骤卡住时, 核对商人和栏位, 点[手动执行脚本](https://omnitreign.smillick.org/relics#manual), 收起 Win+G 后回游戏按 F3. 手动翻页只发剩余次数, 漏翻请按 Pause 停止并重新校准. 已经自己做完的步骤直接勾选当前行, 程序会跳过这一步.
+当前步骤卡住时, 核对商人和栏位, 点[手动执行脚本](https://omnitreign.smillick.org/relics#manual), 收起 Win+G 后回游戏按开始键. 手动翻页只发剩余次数, 漏翻请按停止键并重新校准. 已经自己做完的步骤直接勾选当前行, 程序会跳过这一步.
 
-按 F3 前请收起 Win+G, 回到游戏单独按下并松开 F3.
+在[预设置](https://omnitreign.smillick.org/relics#keys)按游戏提示填写上一分类和下一分类. 脚本默认按 F3 开始或继续, F4 暂停, Pause 停止. 改键后先点"按键测试". 收起 Win+G, 回到游戏再按开始键. 最短翻页间隔默认 110 毫秒, 可调 80-200 毫秒.
 
-**如需排查, 按 Win+R 打开 `%LOCALAPPDATA%\Omnitreign\relic-tabs`. F3 无反应时看 `f3.log`, 翻页异常时看最新的 `.tsv` 文件.**
+买完按实际画面选当前位置. 买到的词条不符时, 点[结果不符](https://omnitreign.smillick.org/relics#buy), 回小壶买 5 颗重新校准.
+
+**按 Win+R 打开 %LOCALAPPDATA%\Omnitreign\relic-tabs. 开始键无反应看 f3.log, 翻页异常看最新的 .tsv, 最近一次偏移看 last-offset.json.**
 
 ## 当前功能
 
@@ -69,7 +71,7 @@ curl.exe -fL "https://npcap.com/dist/npcap-1.90.exe" -o "%TEMP%\npcap-1.90.exe" 
 如果采集一直收不到对局信息, 或切换加速器后地图不再更新, 可以按以下顺序排查.
 
 1. **查看当前网络出口.** 在解压目录双击 `查看网卡状态.cmd`. 对照“当前 Up 网卡”“默认和 /1 路由”与“已保存的选中网卡”. 最后一项来自最近一次采集记录. 按回车刷新, 输入 `Q` 退出.
-2. **检查 Npcap 能否打开网卡.** 双击 `client\tools\Omnitreign-Check-Adapters.cmd`. `[OK]` 表示可以打开, `[FAIL]` 表示该网卡打开失败. 如果出现 `[ERROR]`, 先看提示, 再到“系统设置 > 采集与本地数据”检查 Npcap.
+2. **在"实时抓包"点"检测网卡".** 按 F5 刷新, 对照当前网卡和采集时打开的网卡, 检查游戏或加速器正在使用的网卡是否收到了报文. 详见[网卡排查](https://omnitreign.smillick.org/guide#adapters).
 3. **核对游戏实际使用的网卡.** 部分虚拟网卡打开失败时仍可开始采集, 但经过这些网卡的对局信息可能遗漏. 如果切换了 Wi-Fi, 有线网络或加速器, 请在本局结束后停止采集, 等网络连接稳定再重新开始.
 
 两个工具都不会更改网卡设置. 如需启用或停用网卡, 请在 Windows 网络设置中手动操作.

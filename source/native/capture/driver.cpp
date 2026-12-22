@@ -391,6 +391,7 @@ DriverStatus NpcapDriver::queryStatus() const {
   }
   return s;
 }
+static void adapter_addresses(std::vector<CaptureInterface> &result, bool windowsOnly);
 std::vector<CaptureInterface> NpcapDriver::enumerateInterfaces() {
   if (!impl_->api)
     impl_->api = std::make_unique<Api>();
@@ -413,6 +414,17 @@ std::vector<CaptureInterface> NpcapDriver::enumerateInterfaces() {
     throw;
   }
   impl_->api->freeDevices(list);
+  adapter_addresses(result, false);
+  return result;
+}
+
+std::vector<CaptureInterface> driver_detail::windows_interfaces() {
+  std::vector<CaptureInterface> result;
+  adapter_addresses(result, true);
+  return result;
+}
+
+static void adapter_addresses(std::vector<CaptureInterface> &result, bool windowsOnly) {
   ULONG size = 16384;
   std::vector<uint8_t> storage(size);
   auto *adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES *>(storage.data());
@@ -432,6 +444,15 @@ std::vector<CaptureInterface> NpcapDriver::enumerateInterfaces() {
   }
   if (code != NO_ERROR)
     throw std::runtime_error("Cannot query local adapters: " + winError(code));
+  if (windowsOnly) {
+    for (auto *a = adapters; a; a = a->Next) {
+      if (!a->AdapterName || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+      CaptureInterface i;
+      i.name = std::string("\\Device\\NPF_") + a->AdapterName;
+      if (a->Description) i.description = std::filesystem::path(a->Description).u8string();
+      result.push_back(std::move(i));
+    }
+  }
   auto normalized = [](std::string name) {
     std::transform(name.begin(), name.end(), name.begin(),
                    [](unsigned char c) { return char(std::tolower(c)); });
@@ -473,12 +494,19 @@ std::vector<CaptureInterface> NpcapDriver::enumerateInterfaces() {
       }
     }
   }
-  return result;
 }
 std::vector<CaptureInterface>
 NpcapDriver::selectInterfaces(const std::vector<std::string> &bound,
-                              const std::vector<std::string> &remotes) {
+                              const std::vector<std::string> &remotes,
+                              std::vector<CaptureInterface> *available) {
   auto candidates = enumerateInterfaces();
+  if (available) *available = candidates;
+  return driver_detail::select_current_interfaces(std::move(candidates), bound, remotes);
+}
+
+std::vector<CaptureInterface> driver_detail::select_current_interfaces(
+    std::vector<CaptureInterface> candidates, const std::vector<std::string> &bound,
+    const std::vector<std::string> &remotes) {
   PMIB_IPFORWARD_TABLE2 table = nullptr;
   auto code = GetIpForwardTable2(AF_UNSPEC, &table);
   if (code != NO_ERROR)

@@ -99,6 +99,12 @@ struct Route {
   std::array<uint8_t, 16> network;
   uint64_t metric;
 };
+// Diagnostics only. This list does not establish Npcap visibility.
+std::vector<CaptureInterface> windows_interfaces();
+// Apply the recorder's route policy to an already enumerated snapshot.
+std::vector<CaptureInterface> select_current_interfaces(
+    std::vector<CaptureInterface> candidates, const std::vector<std::string> &bound,
+    const std::vector<std::string> &remotes);
 std::vector<CaptureInterface> select_interfaces(
     std::vector<CaptureInterface> candidates, const std::vector<Route> &routes,
     const std::vector<std::string> &bound, const std::vector<std::string> &remotes);
@@ -167,7 +173,8 @@ public:
   std::vector<CaptureInterface> enumerateInterfaces();
   std::vector<CaptureInterface>
   selectInterfaces(const std::vector<std::string> &boundAddresses = {},
-                   const std::vector<std::string> &remoteAddresses = {});
+                   const std::vector<std::string> &remoteAddresses = {},
+                   std::vector<CaptureInterface> *available = nullptr);
   std::vector<CaptureInterface> start(const std::vector<std::string> &names,
                                       PacketCallback callback);
   void stop(); // Waits for all callbacks and closes only this driver's handles.

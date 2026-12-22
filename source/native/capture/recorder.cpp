@@ -498,13 +498,22 @@ int record(const RecordOptions &opt) {
       throw std::runtime_error(access["reason"].string());
     auto bindings = game_sockets();
     status["gamePresent"] = bindings.game_present;
+    status["gameAtStart"] = bindings.game_present;
     Inbox inbox;
     NpcapDriver driver;
+    std::vector<CaptureInterface> available;
     auto ifaces = driver.selectInterfaces(bindings.local_addresses,
-                                          bindings.remote_addresses);
+                                          bindings.remote_addresses, &available);
     std::vector<std::string> requested;
     for (const auto &i : ifaces)
       requested.push_back(i.name);
+    // Compare the same Npcap snapshot that drove the selection. Do not open
+    // unrelated adapters or copy their addresses to the recording.
+    Json::Array unselected;
+    for (const auto &i : available)
+      if (i.operational && !i.loopback && std::find(requested.begin(), requested.end(), i.name) == requested.end())
+        unselected.emplace_back(Object{{"interface", i.name}, {"physical", i.physical}, {"name", i.description}});
+    status["startupUnselected"] = std::move(unselected);
     if (requested.empty())
       throw std::runtime_error("未找到可用采集网卡");
     if (fs::exists(opt.stop_file)) {
@@ -515,19 +524,15 @@ int record(const RecordOptions &opt) {
     std::unique_ptr<Decode> decoder;
     if (opt.mode != "raw")
       decoder = std::make_unique<Decode>(opt);
-    std::vector<CaptureInterface> opened;
-    try {
-      opened = driver.start(requested, [&](Packet p) { inbox.receive(std::move(p)); });
-    } catch (const std::runtime_error &) {
-      // Startup can fail before a manifest exists. Keep the selection
-      // evidence in status.json without recording socket addresses.
-      Json candidates = Json::Array{};
-      for (const auto &i : ifaces)
-        candidates.array().emplace_back(Object{{"interface", i.name}, {"physical", i.physical},
-                                               {"loopback", i.loopback}, {"reasons", strings(i.selectionReasons)}});
-      status["startupInterfaces"] = std::move(candidates);
-      throw;
-    }
+    // Keep the requested set even if Npcap opens only some of it.
+    auto describe_candidate = [](const CaptureInterface &i) {
+      return Object{{"interface", i.name}, {"physical", i.physical},
+                    {"loopback", i.loopback}, {"reasons", strings(i.selectionReasons)}};
+    };
+    Json startup = Json::Array{};
+    for (const auto &i : ifaces) startup.array().emplace_back(describe_candidate(i));
+    status["startupInterfaces"] = std::move(startup);
+    auto opened = driver.start(requested, [&](Packet p) { inbox.receive(std::move(p)); });
     std::vector<std::string> names, addresses;
     for (auto &i : opened) {
       names.push_back(i.name);
@@ -596,6 +601,8 @@ int record(const RecordOptions &opt) {
     bool route_changed = false;
     std::string route_check_error;
     std::vector<std::string> uncovered;
+    std::map<std::string, Json> missed_routes;
+    std::vector<uint64_t> matched_by_interface(opened.size());
     std::future<std::vector<CaptureInterface>> route_query;
     std::string reason, previous_sockets;
     bool decode = bool(decoder);
@@ -620,6 +627,7 @@ int record(const RecordOptions &opt) {
         disk.capturedLength = uint32_t(p.bytes.size());
         disk.bytes = std::move(p.bytes);
         writer.append(disk);
+        ++matched_by_interface.at(p.interface_id);
         ++saved;
         if (!deadline && opt.mode == "map") deadline = seconds() + 900;
       }
@@ -678,6 +686,7 @@ int record(const RecordOptions &opt) {
         counters.array().push_back(
             Object{{"interfaceId", int(i.interfaceId)},
                    {"packets", double(i.packets)},
+                   {"matchedPackets", double(matched_by_interface.at(i.interfaceId))},
                    {"received", double(i.received)},
                    {"dropped", double(i.dropped)},
                    {"interfaceDropped", double(i.interfaceDropped)},
@@ -702,6 +711,11 @@ int record(const RecordOptions &opt) {
                                         {"routeChanged", route_changed},
                                         {"uncoveredInterfaces", strings(uncovered)},
                                         {"unopenedInterfaces", unopened}};
+      if (!missed_routes.empty()) {
+        Json::Array history;
+        for (const auto &[_, info] : missed_routes) history.push_back(info);
+        status["networkCapture"]["missedRoutes"] = std::move(history);
+      }
       if (savedDatagrams)
         status["networkCapture"]["secondsSinceMatch"] = std::max(0., seconds() - last_match);
       if (!route_check_error.empty())
@@ -820,8 +834,11 @@ int record(const RecordOptions &opt) {
               if (i.loopback) continue;
               if (std::find(names.begin(), names.end(), i.name) != names.end())
                 covered = true;
-              else
+              else {
                 uncovered.push_back(i.name);
+                // Keep the reason even after a transient route disappears.
+                if (!missed_routes.count(i.name)) missed_routes.emplace(i.name, describe_candidate(i));
+              }
             }
             std::sort(uncovered.begin(), uncovered.end());
             // A candidate already reported as unavailable at startup is not a route change.
