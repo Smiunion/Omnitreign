@@ -4,17 +4,21 @@
 
 Omnitreign 是 Smillick 为《艾尔登法环 黑夜君临》玩家制作的 Windows 对局录制与复盘工具.
 
-[下载 0.97.4 Windows x64](https://github.com/Smiunion/Omnitreign/releases/download/v0.97.4/Omnitreign-0.97.4-Windows-x64.zip) · [本体使用教程](https://omnitreign.smillick.org/guide) · [遗物抽取图文教程](https://omnitreign.smillick.org/relics) · [更新日志](CHANGELOG.md) · [网卡诊断](#网卡诊断)
+[下载 0.97.4.1 Windows x64](https://github.com/Smiunion/Omnitreign/releases/download/v0.97.4.1/Omnitreign-0.97.4.1-Windows-x64.zip) · [本体使用教程](https://omnitreign.smillick.org/guide) · [遗物抽取图文教程](https://omnitreign.smillick.org/relics) · [更新日志](CHANGELOG.md) · [网卡诊断](#网卡诊断)
 
-## 更新到 0.97.4
+## 更新到 0.97.4.1
 
-在客户端首页点击"检查更新". 0.97.3 文件完整时只需下载约 8.69 MiB 的增量包. 其他版本或文件不完整时会下载完整包. 本次沿用 Game Bar 小组件 0.97.0.14.
+**本次仅修复未启用 DLC 时的遗物抽取问题. 使用正常的玩家无需更新.**
 
-首次安装或手动更新请下载 [Windows x64 完整包](https://github.com/Smiunion/Omnitreign/releases/download/v0.97.4/Omnitreign-0.97.4-Windows-x64.zip), 退出旧版和后台采集, 将全部文件解压到新文件夹, 再打开 `Omnitreign.exe`. 如果录制保存在旧目录, 请保留旧目录并在设置中选回原路径.
+在客户端首页点击"检查更新". 0.97.4 文件完整时只需下载约 8.64 MiB 的增量包. 其他版本或文件不完整时会下载完整包. 本次沿用 Game Bar 小组件 0.97.0.14.
+
+首次安装或手动更新请下载 [Windows x64 完整包](https://github.com/Smiunion/Omnitreign/releases/download/v0.97.4.1/Omnitreign-0.97.4.1-Windows-x64.zip), 退出旧版和后台采集, 将全部文件解压到新文件夹, 再打开 `Omnitreign.exe`. 如果录制保存在旧目录, 请保留旧目录并在设置中选回原路径.
 
 ## 遗物抽取
 
 在"系统设置 > 功能"确认 Relics 可用, 开启遗物种子解析, 选择全程实时解码. **先点开始采集, 再进多人匹配. 第一次采集请不要开单人模式.** 普通模式和深夜深度 1-5 均可用本机生成的奖励球反搜进程种子. 没搜到时查看[复盘总览的提示](https://omnitreign.smillick.org/guide#seed). 回圆桌后先别退出游戏, 到"遗物抽取 > 预设置"导入本进程种子, 再校准位置, 选择目标和规划路线. 公开版不读取游戏存档.
+
+未启用 DLC 时, 到"遗物抽取 > 预设置"把 DLC 设为"未解锁"并保存. 在小壶一次购买 5 颗普通"情景原石", 共 3000 暗痕, 按获得顺序校准后重新规划. 商店里只有一款普通情景原石, 不用找"至1.02".
 
 半自动和自动选品需要按 **Win+G** 打开并固定 **Omnitreign Relics** 悬浮窗. 请完整露出左侧商店界面. 换店超时后请手动进入目标商店的商品第一栏, 再按开始键继续. 目前使用自动选品需要将游戏语言切换为简体中文. 购买数量和付款由你确认. [从设置到确认购买的图文教程](https://omnitreign.smillick.org/relics)
 
